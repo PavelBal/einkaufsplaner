@@ -1,0 +1,245 @@
+<!DOCTYPE html>
+<html lang="de">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+  <meta name="theme-color" content="#0f172a" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+  <title>Einkaufsplaner</title>
+  <link rel="manifest" href="./manifest.json" />
+  <link rel="icon" type="image/svg+xml" href="./icons/icon.svg" />
+  <link rel="stylesheet" href="./styles.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="topbar-main">
+      <div class="brand">
+        <span class="brand-dot" id="syncDot" title="Sync-Status"></span>
+        <div>
+          <h1>Einkaufsplaner</h1>
+          <div class="sync-meta" id="syncMeta">Lokal-Modus</div>
+        </div>
+      </div>
+      <div class="topbar-actions">
+        <button class="icon-btn" id="btnSync" type="button" title="Jetzt synchronisieren" aria-label="Synchronisieren">
+          <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M21 12a9 9 0 0 0-9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"/>
+            <path d="M3 3v5h5"/>
+            <path d="M3 12a9 9 0 0 0 9 9 9.75 9.75 0 0 0 6.74-2.74L21 16"/>
+            <path d="M16 16h5v5"/>
+          </svg>
+        </button>
+        <button class="icon-btn" id="btnSettings" type="button" title="Einstellungen & Sync" aria-label="Einstellungen">
+          <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <circle cx="12" cy="12" r="3"/>
+            <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.6.85 1 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/>
+          </svg>
+        </button>
+      </div>
+    </div>
+
+    <nav class="mode-switch" role="tablist" aria-label="Modus wählen">
+      <button class="mode-tab active" data-mode="check" role="tab" aria-selected="true" type="button">
+        <span>Vorrats-Check</span>
+        <span class="pill-count" id="countCheck">0</span>
+      </button>
+      <button class="mode-tab" data-mode="shop" role="tab" aria-selected="false" type="button">
+        <span>Einkaufen</span>
+        <span class="pill-count" id="countShop">0</span>
+      </button>
+    </nav>
+  </header>
+
+  <main class="container">
+    <!-- MODUS 1: VORRATS-CHECK -->
+    <section id="viewCheck" class="view active">
+      <div class="toolbar">
+        <input type="search" id="searchCheck" class="input" placeholder="Vorräte durchsuchen…" autocomplete="off" />
+        <button class="btn btn-secondary" id="btnOnlyNeeded" type="button" aria-pressed="false">Nur fehlend</button>
+        <button class="btn btn-primary" id="btnAddItemCheck" type="button">+ Artikel</button>
+      </div>
+      <p class="hint-line">Ankreuzen, was <strong>fehlt</strong> — landet automatisch im Einkaufsmodus.</p>
+      <div id="checkList" class="groups-stack"></div>
+    </section>
+
+    <!-- MODUS 2: EINKAUFEN -->
+    <section id="viewShop" class="view">
+      <!-- Wochenplan -->
+      <div class="card wochenplan-card">
+        <button class="card-toggle" id="toggleWochenplan" type="button" aria-expanded="true">
+          <span class="card-title">Wochenplan</span>
+          <span class="card-summary" id="wochenplanSummary">Keine Gerichte geplant</span>
+        </button>
+        <div class="wochenplan-body" id="wochenplanBody"></div>
+      </div>
+
+      <!-- Kanal-Filter -->
+      <div class="channel-bar" role="group" aria-label="Kanal-Filter">
+        <button class="channel-btn active" data-channel="all" type="button">Alle <span id="chAll">0</span></button>
+        <button class="channel-btn" data-channel="supermarkt" type="button">Supermarkt <span id="chMarket">0</span></button>
+        <button class="channel-btn" data-channel="online" type="button">Online <span id="chOnline">0</span></button>
+      </div>
+
+      <!-- Quick Add mit Duplikat-Schutz -->
+      <form class="quick-add" id="quickAddForm">
+        <input type="text" id="quickAddInput" class="input" placeholder="Schnell hinzufügen (z. B. Knoblauch, 250g Tofu)…" autocomplete="off" />
+        <button class="btn btn-primary" type="submit">+</button>
+      </form>
+
+      <div id="shopList" class="groups-stack"></div>
+
+      <!-- Sticky Abschluss-Leiste -->
+      <div class="finish-bar hidden" id="finishBar">
+        <div class="finish-info" id="finishInfo">0 abgehakt</div>
+        <button class="btn btn-success" id="btnFinishShop" type="button">Einkauf abschließen</button>
+      </div>
+    </section>
+  </main>
+
+  <!-- MODAL: ARTIKEL BEARBEITEN / NEU -->
+  <div class="modal-backdrop hidden" id="itemModal" role="dialog" aria-modal="true" aria-labelledby="itemModalTitle">
+    <div class="modal">
+      <div class="modal-header">
+        <h2 id="itemModalTitle">Artikel</h2>
+        <button class="icon-btn" data-close-modal="itemModal" type="button" aria-label="Schließen">✕</button>
+      </div>
+      <form id="itemForm" class="modal-body">
+        <input type="hidden" id="fId" />
+        <label class="field">
+          <span>Name</span>
+          <input type="text" id="fName" class="input" required />
+        </label>
+        <div class="field-row">
+          <label class="field">
+            <span>Menge</span>
+            <input type="text" id="fQty" class="input" placeholder="z. B. 250" />
+          </label>
+          <label class="field">
+            <span>Einheit</span>
+            <input type="text" id="fUnit" class="input" placeholder="g, ml, Stk, Bund" />
+          </label>
+        </div>
+        <label class="field">
+          <span>Notiz / Marke / Gericht</span>
+          <input type="text" id="fNote" class="input" placeholder="z. B. Alpecin oder (Ramen)" />
+        </label>
+        <label class="field">
+          <span>Supermarkt-Gang</span>
+          <select id="fAisle" class="input">
+            <option value="1. Obst & Gemüse">1. Obst & Gemüse</option>
+            <option value="2. Kühlregal & Molkerei">2. Kühlregal & Molkerei</option>
+            <option value="3. Trockensortiment & Backwaren">3. Trockensortiment & Backwaren</option>
+            <option value="4. Drogerie, Waschmittel & Haushalt">4. Drogerie, Waschmittel & Haushalt</option>
+            <option value="5. Tiefkühl & Kasse">5. Tiefkühl & Kasse</option>
+          </select>
+        </label>
+        <div class="field-row">
+          <label class="field">
+            <span>Kanal</span>
+            <select id="fChannel" class="input">
+              <option value="supermarkt">Supermarkt</option>
+              <option value="online">Online (dm / Amazon)</option>
+            </select>
+          </label>
+          <label class="field">
+            <span>Vorrats-Bereich</span>
+            <select id="fGroup" class="input">
+              <option value="1. Kühlschrank">1. Kühlschrank</option>
+              <option value="2. Obst & Gemüse (Basics)">2. Obst & Gemüse (Basics)</option>
+              <option value="3. Obst & Gemüse (Frisch)">3. Obst & Gemüse (Frisch)</option>
+              <option value="4. Vorratskammer">4. Vorratskammer</option>
+              <option value="5. Wäschepflege">5. Wäschepflege</option>
+              <option value="6. Drogerie & Haushalt">6. Drogerie & Haushalt</option>
+              <option value="Rezept / Einmalig">Rezept / Einmalig</option>
+            </select>
+          </label>
+        </div>
+        <label class="checkbox-field">
+          <input type="checkbox" id="fIsMaster" />
+          <span>Dauerhafter Master-Artikel (bleibt nach Einkauf als Vorrat erhalten)</span>
+        </label>
+        <div class="modal-footer">
+          <button class="btn btn-danger hidden" id="btnDeleteItem" type="button">Löschen</button>
+          <div class="spacer"></div>
+          <button class="btn btn-secondary" data-close-modal="itemModal" type="button">Abbrechen</button>
+          <button class="btn btn-primary" type="submit">Speichern</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- MODAL: WOCHENPLAN SLOT BEARBEITEN -->
+  <div class="modal-backdrop hidden" id="planModal" role="dialog" aria-modal="true" aria-labelledby="planModalTitle">
+    <div class="modal">
+      <div class="modal-header">
+        <h2 id="planModalTitle">Wochenplan bearbeiten</h2>
+        <button class="icon-btn" data-close-modal="planModal" type="button" aria-label="Schließen">✕</button>
+      </div>
+      <form id="planForm" class="modal-body">
+        <input type="hidden" id="pSlot" />
+        <label class="field">
+          <span>Gericht</span>
+          <input type="text" id="pDish" class="input" placeholder="z. B. Hausgemachte Ramen-Suppe" />
+        </label>
+        <label class="field">
+          <span>Portionen</span>
+          <input type="number" id="pPortions" class="input" min="1" max="12" value="2" />
+        </label>
+        <label class="field">
+          <span>Notizen</span>
+          <input type="text" id="pNotes" class="input" placeholder="z. B. Reste für Montag" />
+        </label>
+        <div class="modal-footer">
+          <button class="btn btn-secondary" data-close-modal="planModal" type="button">Abbrechen</button>
+          <button class="btn btn-primary" type="submit">Speichern</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- MODAL: EINSTELLUNGEN & SYNC -->
+  <div class="modal-backdrop hidden" id="settingsModal" role="dialog" aria-modal="true" aria-labelledby="settingsModalTitle">
+    <div class="modal">
+      <div class="modal-header">
+        <h2 id="settingsModalTitle">Sync & Einstellungen</h2>
+        <button class="icon-btn" data-close-modal="settingsModal" type="button" aria-label="Schließen">✕</button>
+      </div>
+      <div class="modal-body">
+        <p class="small-muted">Verbinde deine Google-Sheets-Datenbank (<code>Einkaufsplaner DB</code>) über die Apps-Script-Web-App für bidirektionalen Sync mit Gemini.</p>
+        <label class="field">
+          <span>Apps Script Web-App URL</span>
+          <input type="url" id="sApiUrl" class="input" placeholder="https://script.google.com/macros/s/.../exec" autocomplete="off" />
+        </label>
+        <label class="field">
+          <span>API-Token</span>
+          <div class="input-with-btn">
+            <input type="password" id="sApiToken" class="input" placeholder="Dein geheimes Token" autocomplete="off" />
+            <button class="btn btn-secondary" id="btnToggleToken" type="button">Zeigen</button>
+          </div>
+        </label>
+        <div class="settings-actions">
+          <button class="btn btn-primary" id="btnSaveAndTest" type="button">Speichern & Verbindung testen</button>
+        </div>
+
+        <hr class="divider" />
+
+        <h3>Lokales Backup & Daten</h3>
+        <div class="settings-grid">
+          <button class="btn btn-secondary" id="btnExportJson" type="button">JSON exportieren</button>
+          <label class="btn btn-secondary file-btn">
+            JSON importieren
+            <input type="file" id="fileImportJson" accept=".json,application/json" hidden />
+          </label>
+          <button class="btn btn-secondary" id="btnForcePull" type="button">Komplett vom Sheet laden</button>
+          <button class="btn btn-danger" id="btnResetLocal" type="button">Werkseinstellungen</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <div id="toast" class="toast hidden" role="status" aria-live="polite"></div>
+
+  <script src="./app.js"></script>
+</body>
+</html>
