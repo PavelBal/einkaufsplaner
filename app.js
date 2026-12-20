@@ -47,8 +47,14 @@
   };
 
   let state = loadState();
+  const AUTO_SYNC_DELAY_MS = 1800;
+  const FOLLOW_UP_SYNC_DELAY_MS = 500;
+
   let syncTimer = null;
   let isSyncing = false;
+  let resyncRequested = false;   // Sync-Trigger, der während eines laufenden Requests einging
+  let forcePullRequested = false;
+  let lastSyncError = null;
   let toastTimer = null;
 
   // --- Helpers ---
@@ -126,13 +132,19 @@
     return state.dirtyItemIds.length + state.deletedItemIds.length + state.dirtyPlanSlots.length;
   }
 
-  function scheduleAutoSync() {
+  function scheduleAutoSync(delay = AUTO_SYNC_DELAY_MS) {
     if (!hasSyncConfig() || !navigator.onLine) {
       renderSyncStatus();
       return;
     }
+    if (isSyncing) {
+      // Nicht verlieren: wird im finally von syncWithServer() nachgeholt.
+      resyncRequested = true;
+      renderSyncStatus();
+      return;
+    }
     clearTimeout(syncTimer);
-    syncTimer = setTimeout(() => syncWithServer({ silent: true }), 1800);
+    syncTimer = setTimeout(() => syncWithServer({ silent: true }), delay);
   }
 
   // --- Initial Seed ---
@@ -170,6 +182,59 @@
     return data;
   }
 
+  // Merged die Server-Antwort mit lokalen Änderungen, die während des Requests entstanden sind.
+  // `sent` enthält den Snapshot (ID -> updated_at) dessen, was mit dem Request übertragen
+  // (bzw. bei forcePull bewusst verworfen) wurde.
+  function applyServerResponse(data, sent) {
+    // 1. Welche lokalen Änderungen sind noch NICHT beim Server angekommen?
+    const localById = new Map(state.items.map((i) => [i.id, i]));
+    const stillDirtyItems = state.dirtyItemIds.filter((id) => {
+      if (!sent.items.has(id)) return true; // erst während des Requests dirty geworden
+      const item = localById.get(id);
+      return Boolean(item) && item.updated_at !== sent.items.get(id); // nach dem Senden erneut geändert
+    });
+    const stillDeleted = state.deletedItemIds.filter((id) => !sent.deletions.has(id));
+
+    const localPlanBySlot = new Map(state.wochenplan.map((w) => [w.slot, w]));
+    const stillDirtyPlan = state.dirtyPlanSlots.filter((slot) => {
+      if (!sent.plan.has(slot)) return true;
+      const entry = localPlanBySlot.get(slot);
+      return Boolean(entry) && entry.updated_at !== sent.plan.get(slot);
+    });
+
+    // 2. Items: Server-Stand als Basis, ungesyncte lokale Änderungen darüberlegen.
+    if (Array.isArray(data.items)) {
+      const dirtySet = new Set(stillDirtyItems);
+      const deletedSet = new Set(stillDeleted);
+      const merged = data.items
+        .filter((i) => !deletedSet.has(i.id))
+        .map((i) => (dirtySet.has(i.id) && localById.has(i.id) ? localById.get(i.id) : i));
+      const mergedIds = new Set(merged.map((i) => i.id));
+      for (const id of stillDirtyItems) {
+        if (!mergedIds.has(id) && localById.has(id)) merged.push(localById.get(id));
+      }
+      state.items = merged;
+    }
+
+    // 3. Wochenplan analog
+    if (Array.isArray(data.wochenplan) && data.wochenplan.length) {
+      const dirtySlots = new Set(stillDirtyPlan);
+      const merged = data.wochenplan.map((w) =>
+        dirtySlots.has(w.slot) && localPlanBySlot.has(w.slot) ? localPlanBySlot.get(w.slot) : w
+      );
+      const mergedSlots = new Set(merged.map((w) => w.slot));
+      for (const slot of stillDirtyPlan) {
+        if (!mergedSlots.has(slot) && localPlanBySlot.has(slot)) merged.push(localPlanBySlot.get(slot));
+      }
+      state.wochenplan = merged;
+    }
+
+    // 4. Nur noch tatsächlich ungesyncte Änderungen behalten
+    state.dirtyItemIds = stillDirtyItems.filter((id) => state.items.some((i) => i.id === id));
+    state.deletedItemIds = stillDeleted;
+    state.dirtyPlanSlots = stillDirtyPlan;
+  }
+
   async function syncWithServer({ silent = false, forcePull = false } = {}) {
     if (!hasSyncConfig()) {
       if (!silent) openModal('settingsModal');
@@ -177,55 +242,82 @@
     }
     if (!navigator.onLine) {
       if (!silent) showToast('Offline — Änderungen sind lokal gespeichert.');
-      renderSyncStatus('dirty');
+      renderSyncStatus();
       return;
     }
-    if (isSyncing) return;
+    if (isSyncing) {
+      // Trigger merken statt verwerfen — wird nach dem laufenden Request nachgeholt.
+      resyncRequested = true;
+      if (forcePull) forcePullRequested = true;
+      if (!silent) showToast('Sync läuft bereits — wird direkt danach wiederholt.');
+      return;
+    }
 
+    clearTimeout(syncTimer);
     isSyncing = true;
-    renderSyncStatus('syncing');
+    resyncRequested = false;
+    renderSyncStatus();
     $('btnSync').classList.add('spinning');
 
+    // Snapshot VOR dem Request: exakt diese Versionen gelten nach Erfolg als synchronisiert.
+    const sent = {
+      items: new Map(),
+      deletions: new Set(state.deletedItemIds),
+      plan: new Map()
+    };
+    const upserts = [];
+    for (const id of state.dirtyItemIds) {
+      const item = state.items.find((i) => i.id === id);
+      sent.items.set(id, item ? item.updated_at : null);
+      if (item) upserts.push({ ...item });
+    }
+    const wochenplanUpserts = [];
+    for (const slot of state.dirtyPlanSlots) {
+      const entry = state.wochenplan.find((w) => w.slot === slot);
+      sent.plan.set(slot, entry ? entry.updated_at : null);
+      if (entry) wochenplanUpserts.push({ ...entry });
+    }
+
+    let succeeded = false;
     try {
-      let data;
-      if (forcePull) {
-        data = await apiCall({ action: 'pull' });
-      } else {
-        const upserts = state.items.filter((i) => state.dirtyItemIds.includes(i.id));
-        const deletions = [...state.deletedItemIds];
-        const wochenplanUpserts = state.wochenplan.filter((w) => state.dirtyPlanSlots.includes(w.slot));
+      const data = forcePull
+        ? await apiCall({ action: 'pull' }) // bewusst: Snapshot-Änderungen werden verworfen
+        : await apiCall({
+            action: 'sync',
+            upserts,
+            deletions: [...sent.deletions],
+            wochenplanUpserts
+          });
 
-        data = await apiCall({
-          action: 'sync',
-          upserts,
-          deletions,
-          wochenplanUpserts
-        });
-      }
-
-      if (Array.isArray(data.items)) {
-        state.items = data.items;
-      }
-      if (Array.isArray(data.wochenplan) && data.wochenplan.length) {
-        state.wochenplan = data.wochenplan;
-      }
-
-      state.dirtyItemIds = [];
-      state.deletedItemIds = [];
-      state.dirtyPlanSlots = [];
+      applyServerResponse(data, sent);
       state.lastSyncAt = data.serverTime || nowIso();
+      lastSyncError = null;
+      succeeded = true;
       saveState();
       render();
 
       if (!silent) showToast('Mit Einkaufsplaner DB synchronisiert.');
     } catch (err) {
       console.error('Sync fehlgeschlagen:', err);
-      renderSyncStatus('error');
+      lastSyncError = err;
       if (!silent) showToast(`Sync-Fehler: ${err.message}`, 4000);
     } finally {
       isSyncing = false;
       $('btnSync').classList.remove('spinning');
+      const followUp = resyncRequested;
+      const followUpForce = forcePullRequested;
+      resyncRequested = false;
+      forcePullRequested = false;
       renderSyncStatus();
+      maybeApplyAppUpdate();
+
+      if (followUpForce) {
+        syncWithServer({ silent: false, forcePull: true });
+      } else if (succeeded ? pendingCount() > 0 : followUp) {
+        // Nach Erfolg: Edits aus der Flugphase sofort nachschieben.
+        // Nach Fehler: nur einmal erneut versuchen, wenn zwischendurch ein Trigger kam (kein Retry-Loop).
+        scheduleAutoSync(FOLLOW_UP_SYNC_DELAY_MS);
+      }
     }
   }
 
@@ -348,7 +440,7 @@
       meta.textContent = 'Synchronisiere…';
       return;
     }
-    if (forcedState === 'error') {
+    if (forcedState === 'error' || (lastSyncError && navigator.onLine && hasSyncConfig())) {
       dot.classList.add('error');
       meta.textContent = 'Sync-Fehler (lokal gespeichert)';
       return;
@@ -584,6 +676,7 @@
 
   function closeModal(id) {
     $(id).classList.add('hidden');
+    maybeApplyAppUpdate();
   }
 
   function openItemModal(item = null) {
@@ -935,11 +1028,48 @@
     });
   }
 
+  // --- App-Updates (Service Worker) ---
+  let appUpdatePending = false;
+  let swRegistration = null;
+
+  // Neue Version erst laden, wenn der Nutzer gerade nichts tut (kein Modal, keine Eingabe, kein Sync).
+  // Alle Daten liegen bereits in localStorage, ein Reload verliert also nichts.
+  function maybeApplyAppUpdate() {
+    if (!appUpdatePending) return;
+    const modalOpen = document.querySelector('.modal-backdrop:not(.hidden)');
+    const el = document.activeElement;
+    const typing = el && /^(INPUT|TEXTAREA|SELECT)$/.test(el.tagName) && el.value;
+    if (isSyncing || modalOpen || typing) return;
+    appUpdatePending = false;
+    window.location.reload();
+  }
+
+  function registerServiceWorker() {
+    if (!('serviceWorker' in navigator)) return;
+    const hadController = Boolean(navigator.serviceWorker.controller);
+
+    navigator.serviceWorker.addEventListener('controllerchange', () => {
+      if (!hadController) return; // Erstinstallation, kein Update
+      appUpdatePending = true;
+      maybeApplyAppUpdate();
+    });
+
+    navigator.serviceWorker
+      .register('./sw.js', { updateViaCache: 'none' })
+      .then((reg) => { swRegistration = reg; })
+      .catch(() => {});
+
+    // iOS/Android-PWAs werden oft nur "resumed" statt neu geladen -> dann aktiv auf Updates prüfen.
+    document.addEventListener('visibilitychange', () => {
+      if (document.visibilityState !== 'visible') return;
+      if (swRegistration && navigator.onLine) swRegistration.update().catch(() => {});
+      maybeApplyAppUpdate();
+    });
+  }
+
   // --- Boot ---
   async function init() {
-    if ('serviceWorker' in navigator) {
-      navigator.serviceWorker.register('./sw.js').catch(() => {});
-    }
+    registerServiceWorker();
     await ensureSeedData();
     bindEvents();
     render();

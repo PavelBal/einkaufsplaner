@@ -51,4 +51,5 @@ Mobile-first Einkaufs- und Vorrats-App für GitHub Pages (`https://pavelbal.gith
 
 ## Hinweis für Claude Code
 - Keine Build-Tools oder `npm`-Abhängigkeiten erforderlich; lokale Vorschau z. B. via `python -m http.server 8080`.
+- **Bei jedem Deploy `CACHE_VERSION` in `sw.js` hochzählen** (z. B. `v2` → `v3`). Nur eine geänderte `sw.js` löst auf installierten PWAs ein sauberes Update aus; die App lädt die neue Version automatisch, sobald kein Dialog offen ist und kein Sync läuft. Ohne Bump kommen Änderungen nur verzögert (Stale-while-revalidate, frühestens beim übernächsten Start) an.
 - Der Apps-Script-Endpunkt nutzt bewusst `Content-Type: text/plain;charset=utf-8`, um CORS-Preflights (`OPTIONS`) zu umgehen, da Google Apps Script keine Preflights beantwortet.
