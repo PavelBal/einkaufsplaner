@@ -738,9 +738,6 @@
     if (!stillOpen) {
       aisleCompletedAt.set(aisle, Date.now());
       setTimeout(renderShopMode, AISLE_FOLD_DELAY_MS + 50);
-    } else {
-      aisleCompletedAt.delete(aisle);
-      expandedDoneAisles.delete(aisle);
     }
     commit();
   }
@@ -936,6 +933,11 @@
       items.sort((a, b) => (a.status === 'bought') - (b.status === 'bought'));
       const openCount = items.filter((i) => i.status === 'needed').length;
       const done = openCount === 0;
+      if (!done) {
+        // Gang wieder offen (Haken entfernt, Quick-Add, Sync …): manuelles Aufklappen vergessen
+        expandedDoneAisles.delete(aisleName);
+        aisleCompletedAt.delete(aisleName);
+      }
       const justCompleted = Date.now() - (aisleCompletedAt.get(aisleName) || 0) < AISLE_FOLD_DELAY_MS;
       const folded = done && !justCompleted && !expandedDoneAisles.has(aisleName);
       const header = done
@@ -1000,12 +1002,14 @@
   // --- Bildschirm im Einkaufsmodus anlassen (Screen Wake Lock) ---
   let wakeLock = null;
   let wakeLockBusy = false;
+  let wakeLockRefused = false; // nach einer Ablehnung erst beim nächsten Zurückkehren in die App erneut versuchen
 
   async function updateWakeLock() {
     if (!('wakeLock' in navigator) || wakeLockBusy) return;
     const want = state.ui.mode === 'shop' && document.visibilityState === 'visible';
-    if (want === Boolean(wakeLock)) return;
+    if (want === Boolean(wakeLock) || (want && wakeLockRefused)) return;
     wakeLockBusy = true;
+    let failed = false;
     try {
       if (want) {
         const lock = await navigator.wakeLock.request('screen');
@@ -1018,10 +1022,14 @@
         await lock.release();
       }
     } catch {
-      wakeLock = null; // z. B. Energiesparmodus — dann eben ohne
+      // z. B. Energiesparmodus — dann eben ohne, und nicht sofort erneut fragen
+      wakeLock = null;
+      failed = true;
+      if (want) wakeLockRefused = true;
     } finally {
       wakeLockBusy = false;
     }
+    if (failed) return;
     // Falls sich der Wunsch während der Anfrage geändert hat (schneller Moduswechsel)
     const wantNow = state.ui.mode === 'shop' && document.visibilityState === 'visible';
     if (wantNow !== Boolean(wakeLock)) updateWakeLock();
@@ -1394,6 +1402,7 @@
     // Online & Tab-Resume auto-sync
     window.addEventListener('online', autoSync);
     document.addEventListener('visibilitychange', () => {
+      if (document.visibilityState === 'visible') wakeLockRefused = false;
       updateWakeLock();
       if (document.visibilityState === 'visible') autoSync();
     });
