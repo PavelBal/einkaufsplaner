@@ -59,6 +59,7 @@ const CHANNEL_SYNONYMS = {
   online: ['online', 'amazon', 'dm', 'internet', 'web']
 };
 const TRUE_VALUES = ['TRUE', 'WAHR', 'JA', 'YES', 'Y', '1', 'X'];
+const FALSE_VALUES = ['FALSE', 'FALSCH', 'NEIN', 'NO', 'N', '0', '-'];
 
 const ITEM_DEFAULTS = {
   master_group: 'Rezept / Einmalig',
@@ -95,6 +96,15 @@ function toBool_(val) {
   return TRUE_VALUES.indexOf(String(val === null || val === undefined ? '' : val).trim().toUpperCase()) >= 0;
 }
 
+// true/false bei erkannter Schreibweise, sonst null (unbekannter Text)
+function parseBool_(val) {
+  if (typeof val === 'boolean') return val;
+  const s = String(val === null || val === undefined ? '' : val).trim().toUpperCase();
+  if (TRUE_VALUES.indexOf(s) >= 0) return true;
+  if (FALSE_VALUES.indexOf(s) >= 0) return false;
+  return null;
+}
+
 function canonical_(synonyms, value) {
   const n = normalizeName_(value);
   const keys = Object.keys(synonyms);
@@ -119,6 +129,19 @@ function cleanValue_(field, value) {
   if (field === 'channel') return canonical_(CHANNEL_SYNONYMS, str) || undefined;
   if (field === 'name' && !str) return undefined;
   return str;
+}
+
+// Fehler, bei dem die App den ganzen Request später erneut senden soll (idempotent).
+function retryableError_(message) {
+  const err = new Error(message);
+  err.retryable = true;
+  return err;
+}
+
+function appendOrThrow_(table, obj) {
+  const row = appendRow_(table, obj);
+  if (!row) throw retryableError_('Neue Zeile konnte nicht gespeichert werden. Bitte erneut synchronisieren.');
+  return row;
 }
 
 function makeId_(name) {
@@ -162,7 +185,8 @@ function readTable_(sheet, expectedHeaders, keyField) {
       const v = idx >= 0 ? raw[idx] : '';
       rawObj[h] = v;
       if (h === 'is_master') obj[h] = toBool_(v);
-      else if (h === 'updated_at') obj[h] = cellToString_(v);
+      // Schlüssel (id/slot) und updated_at roh lesen — dieselbe Darstellung wie bei der Zeilensuche
+      else if (h === keyField || h === 'updated_at') obj[h] = cellToString_(v);
       else obj[h] = idx >= 0 ? String(display[r][idx] || '').trim() : '';
     });
     rows.push({ rowNum: r + 1, obj: obj, raw: rawObj, deleted: false });
@@ -196,7 +220,9 @@ function locateRow_(table, row) {
   const key = row.obj[table.keyField];
   if (!key) return row.rowNum;
   const keyCol = table.col[table.keyField] + 1;
-  const current = cellToString_(table.sheet.getRange(row.rowNum, keyCol).getValue());
+  const current = row.rowNum >= 2
+    ? cellToString_(table.sheet.getRange(row.rowNum, keyCol).getValue())
+    : null;
   if (current !== key) row.rowNum = findRowNumByKey_(table, key);
   return row.rowNum;
 }
@@ -234,40 +260,58 @@ function appendRow_(table, obj) {
     if (h === table.keyField) return;
     values[h] = obj[h] === undefined || obj[h] === null ? '' : obj[h];
   });
-  patchRow_(table, row, values);
+  if (!patchRow_(table, row, values)) {
+    row.deleted = true;
+    return null;
+  }
   return row;
 }
 
-// Löscht markierte Zeilen. Die Zeilennummern werden frisch per Schlüssel ermittelt,
-// damit verschobene Zeilen trotzdem gelöscht werden (und nie eine falsche).
+// Löscht markierte Zeilen. Vor JEDER Löschung wird die Position frisch per Schlüssel
+// ermittelt und direkt davor nochmals geprüft, damit parallel eingefügte/verschobene
+// Zeilen nie zum Löschen der falschen Zeile führen.
 function flushDeletions_(table) {
-  const keys = {};
+  const keys = new Set();
   table.rows.forEach((row) => {
-    if (row.deleted && row.obj[table.keyField]) keys[row.obj[table.keyField]] = true;
+    if (row.deleted && row.obj[table.keyField]) keys.add(row.obj[table.keyField]);
   });
-  if (!Object.keys(keys).length) return;
-  // Im selben Request neu angelegte Zeilen mit gleichem Schlüssel (Löschen + Rückgängig) schützen
-  const keep = {};
-  table.rows.forEach((row) => {
-    if (!row.deleted && keys[row.obj[table.keyField]]) keep[locateRow_(table, row)] = true;
-  });
-  const lastRow = table.sheet.getLastRow();
-  if (lastRow < 2) return;
-  const ids = table.sheet.getRange(2, table.col[table.keyField] + 1, lastRow - 1, 1).getValues();
-  for (let i = ids.length - 1; i >= 0; i--) {
-    if (keys[cellToString_(ids[i][0])] && !keep[i + 2]) table.sheet.deleteRow(i + 2);
+  if (!keys.size) return;
+  const keyCol = table.col[table.keyField] + 1;
+
+  for (let guard = 0; guard < 1000; guard++) {
+    // Im selben Request neu angelegte Zeilen mit gleichem Schlüssel (Löschen + Rückgängig) schützen
+    const keep = new Set();
+    table.rows.forEach((row) => {
+      if (!row.deleted && keys.has(row.obj[table.keyField])) keep.add(locateRow_(table, row));
+    });
+    const lastRow = table.sheet.getLastRow();
+    if (lastRow < 2) return;
+    const ids = table.sheet.getRange(2, keyCol, lastRow - 1, 1).getValues();
+    let target = -1;
+    let targetKey = null;
+    for (let i = ids.length - 1; i >= 0; i--) {
+      const key = cellToString_(ids[i][0]);
+      if (keys.has(key) && !keep.has(i + 2)) {
+        target = i + 2;
+        targetKey = key;
+        break;
+      }
+    }
+    if (target < 0) return; // nichts mehr zu löschen
+    if (cellToString_(table.sheet.getRange(target, keyCol).getValue()) !== targetKey) continue; // verschoben -> neu suchen
+    table.sheet.deleteRow(target);
   }
 }
 
 // Vergibt IDs für Zeilen, die ohne ID im Sheet stehen (z. B. von Gemini angelegt).
 function ensureItemIds_(table) {
-  const used = {};
-  table.rows.forEach((row) => { if (row.obj.id) used[row.obj.id] = true; });
+  const used = new Set();
+  table.rows.forEach((row) => { if (row.obj.id) used.add(row.obj.id); });
   table.rows.forEach((row) => {
     if (row.obj.id || !row.obj.name) return;
     let id = makeId_(row.obj.name);
-    while (used[id]) id = makeId_(row.obj.name);
-    used[id] = true;
+    while (used.has(id)) id = makeId_(row.obj.name);
+    used.add(id);
     patchRow_(table, row, { id: id });
   });
 }
@@ -288,9 +332,12 @@ function normalizeItems_(table) {
     if (channel && channel !== row.obj.channel) fix.channel = channel;
     if (!channel) row.obj.channel = 'supermarkt';
 
+    // Nur erkannte Schreibweisen ("ja", "WAHR", "nein", ...) korrigieren; unbekannter Text bleibt stehen
     const rawMaster = row.raw ? row.raw.is_master : row.obj.is_master;
-    if (typeof rawMaster !== 'boolean' && String(rawMaster === null || rawMaster === undefined ? '' : rawMaster).trim() !== '') {
-      fix.is_master = toBool_(rawMaster);
+    const master = parseBool_(rawMaster);
+    if (typeof rawMaster !== 'boolean' && master !== null &&
+        String(rawMaster === null || rawMaster === undefined ? '' : rawMaster).trim() !== '') {
+      fix.is_master = master;
     }
 
     if (Object.keys(fix).length) patchRow_(table, row, fix);
@@ -339,12 +386,20 @@ function applyItemUpserts_(table, upserts, result) {
         ['qty', 'unit', 'note'].forEach((f) => {
           if (clean[f]) patch[f] = clean[f];
         });
-        if (incId && incId !== row.obj.id) result.idMap[incId] = row.obj.id;
       }
+      let stored = true;
       if (Object.keys(patch).length) {
         patch.updated_at = updatedAt;
-        patchRow_(table, row, patch);
+        stored = patchRow_(table, row, patch);
       }
+      if (!stored) {
+        // Zeile wurde während des Requests im Sheet gelöscht
+        row.deleted = true;
+        if (isNew) throw retryableError_('Zeile wurde während des Syncs verändert. Bitte erneut synchronisieren.');
+        result.skipped.push({ id: incId, name: String(incoming.name || incId) });
+        return;
+      }
+      if (matchedByName && incId && incId !== row.obj.id) result.idMap[incId] = row.obj.id;
     } else if (isNew) {
       if (!clean.name) return;
       const obj = {};
@@ -353,7 +408,7 @@ function applyItemUpserts_(table, upserts, result) {
       });
       obj.id = incId || makeId_(clean.name);
       obj.updated_at = updatedAt;
-      appendRow_(table, obj);
+      appendOrThrow_(table, obj);
     } else {
       // Im Sheet gelöscht, während die App eine Änderung offen hatte -> Löschung gewinnt.
       result.skipped.push({ id: incId, name: String(incoming.name || incId) });
@@ -373,13 +428,11 @@ function applyPlanUpserts_(table, upserts) {
     patch.updated_at = cleanValue_('updated_at', incoming.updated_at) || new Date().toISOString();
 
     const row = findRow_(table, slot);
-    if (row) {
-      patchRow_(table, row, patch);
-    } else {
-      const obj = { slot: slot, dish: '', portions: '2', notes: '', updated_at: '' };
-      Object.keys(patch).forEach((k) => { obj[k] = patch[k]; });
-      appendRow_(table, obj);
-    }
+    if (row && patchRow_(table, row, patch)) return;
+    if (row) row.deleted = true; // Zeile während des Requests entfernt -> neu anlegen
+    const obj = { slot: slot, dish: '', portions: '2', notes: '', updated_at: '' };
+    Object.keys(patch).forEach((k) => { obj[k] = patch[k]; });
+    appendOrThrow_(table, obj);
   });
 }
 
@@ -470,7 +523,11 @@ function doPost(e) {
       skipped: result.skipped
     });
   } catch (err) {
-    return jsonOut_({ ok: false, error: String(err && err.message ? err.message : err) });
+    return jsonOut_({
+      ok: false,
+      retryable: Boolean(err && err.retryable),
+      error: String(err && err.message ? err.message : err)
+    });
   } finally {
     lock.releaseLock();
   }
