@@ -340,29 +340,25 @@ body {
   flex-shrink: 0;
 }
 
-.channel-pill {
-  font-size: 0.72rem;
+.channel-tag {
+  font-size: 0.7rem;
   font-weight: 600;
-  padding: 4px 8px;
+  padding: 1px 6px;
   border-radius: 999px;
-  border: 1px solid var(--border);
-  background: var(--bg);
-  color: var(--muted);
-  cursor: pointer;
-}
-.channel-pill.online {
   background: var(--blue-soft);
-  border-color: rgba(56, 189, 248, 0.45);
+  border: 1px solid rgba(56, 189, 248, 0.45);
   color: var(--blue);
 }
 
 .mini-btn {
-  width: 30px;
-  height: 30px;
-  border-radius: 8px;
+  width: 44px;
+  height: 44px;
+  margin: -7px -8px -7px 0;
+  border-radius: 10px;
   border: 1px solid transparent;
   background: transparent;
   color: var(--muted);
+  font-size: 1.05rem;
   cursor: pointer;
   display: inline-flex;
   align-items: center;
@@ -561,8 +557,25 @@ h3 { margin: 0; font-size: 0.95rem; }
   font-size: 0.86rem;
   box-shadow: var(--shadow);
   z-index: 60;
+  width: max-content;
   max-width: calc(100% - 32px);
   text-align: center;
+  display: flex;
+  align-items: center;
+  gap: 12px;
+}
+.toast.has-action { padding: 6px 6px 6px 16px; text-align: left; }
+.toast-action {
+  border: none;
+  background: var(--primary-soft);
+  color: var(--primary);
+  font-weight: 700;
+  font-size: 0.86rem;
+  padding: 8px 14px;
+  min-height: 36px;
+  border-radius: 999px;
+  cursor: pointer;
+  white-space: nowrap;
 }
 
 .hidden { display: none !important; }

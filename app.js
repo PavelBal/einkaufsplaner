@@ -21,6 +21,9 @@
     '5. Tiefkühl & Kasse'
   ];
 
+  const ITEM_FIELDS = ['name', 'master_group', 'aisle', 'channel', 'status', 'qty', 'unit', 'note', 'is_master'];
+  const PLAN_FIELDS = ['dish', 'portions', 'notes'];
+
   const DEFAULT_STATE = {
     items: [],
     wochenplan: [
@@ -28,9 +31,12 @@
       { slot: 'Wochenende 1', dish: '', portions: '2', notes: '', updated_at: '' },
       { slot: 'Wochenende 2', dish: '', portions: '2', notes: '', updated_at: '' }
     ],
-    dirtyItemIds: [],
+    // Ungesyncte Änderungen, feldgenau: { [id]: { fields: [...], isNew: bool } }
+    itemChanges: {},
+    planChanges: {},          // { [slot]: { fields: [...] } }
     deletedItemIds: [],
-    dirtyPlanSlots: [],
+    // Änderungen, die gerade beim Server sind (überlebt einen App-Kill mitten im Request)
+    inflight: null,
     settings: {
       apiUrl: '',
       apiToken: ''
@@ -47,8 +53,19 @@
   };
 
   let state = loadState();
+
+  const AUTO_SYNC_DELAY_MS = 1800;
+  const FOLLOW_UP_SYNC_DELAY_MS = 500;
+  const SYNC_TIMEOUT_MS = 15000;
+  const RETRY_DELAYS_MS = [5000, 30000, 120000];
+  const UNDO_TOAST_MS = 6000;
+
   let syncTimer = null;
   let isSyncing = false;
+  let resyncRequested = false;   // Sync-Trigger, der während eines laufenden Requests einging
+  let forcePullRequested = false;
+  let lastSyncError = null;
+  let retryAttempt = 0;
   let toastTimer = null;
 
   // --- Helpers ---
@@ -76,12 +93,41 @@
       .replace(/"/g, '&quot;');
   }
 
-  function showToast(msg, duration = 2600) {
+  let undoToastActive = false;
+
+  function hideToast() {
+    $('toast').classList.add('hidden');
+    if (undoToastActive) {
+      undoToastActive = false;
+      maybeApplyAppUpdate(); // ein wartendes Update erst nach Ablauf der Undo-Möglichkeit laden
+    }
+  }
+
+  // action: optional { label, fn } -> Button im Toast (z. B. "Rückgängig")
+  function showToast(msg, duration = 2600, action = null) {
     const el = $('toast');
-    el.textContent = msg;
+    el.textContent = '';
+    const text = document.createElement('span');
+    text.textContent = msg;
+    el.appendChild(text);
+    if (action) {
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'toast-action';
+      btn.textContent = action.label;
+      btn.addEventListener('click', () => {
+        clearTimeout(toastTimer);
+        undoToastActive = false; // kein Update-Reload, bevor die Aktion gelaufen ist
+        hideToast();
+        action.fn();
+      }, { once: true });
+      el.appendChild(btn);
+    }
+    el.classList.toggle('has-action', Boolean(action));
+    undoToastActive = Boolean(action);
     el.classList.remove('hidden');
     clearTimeout(toastTimer);
-    toastTimer = setTimeout(() => el.classList.add('hidden'), duration);
+    toastTimer = setTimeout(hideToast, duration);
   }
 
   function loadState() {
@@ -89,12 +135,24 @@
       const raw = localStorage.getItem(STORAGE_KEY);
       if (!raw) return structuredClone(DEFAULT_STATE);
       const parsed = JSON.parse(raw);
-      return {
+      const loaded = {
         ...structuredClone(DEFAULT_STATE),
         ...parsed,
         settings: { ...DEFAULT_STATE.settings, ...(parsed.settings || {}) },
         ui: { ...DEFAULT_STATE.ui, ...(parsed.ui || {}) }
       };
+      // Migration vom alten Format (ganze Items als dirty markiert)
+      if (Array.isArray(parsed.dirtyItemIds)) {
+        for (const id of parsed.dirtyItemIds) {
+          loaded.itemChanges[id] = { fields: [...ITEM_FIELDS], isNew: true };
+        }
+      }
+      if (Array.isArray(parsed.dirtyPlanSlots)) {
+        for (const slot of parsed.dirtyPlanSlots) loaded.planChanges[slot] = { fields: [...PLAN_FIELDS] };
+      }
+      delete loaded.dirtyItemIds;
+      delete loaded.dirtyPlanSlots;
+      return loaded;
     } catch {
       return structuredClone(DEFAULT_STATE);
     }
@@ -108,31 +166,166 @@
     return Boolean(state.settings.apiUrl.trim() && state.settings.apiToken.trim());
   }
 
-  function markItemDirty(id) {
-    if (!state.dirtyItemIds.includes(id)) state.dirtyItemIds.push(id);
+  // --- Change Tracking (feldgenau, damit Gemini-Änderungen an anderen Feldern erhalten bleiben) ---
+  const union = (a, b) => [...new Set([...(a || []), ...(b || [])])];
+
+  function recordItemChange(id, fields, isNew = false) {
+    const prev = state.itemChanges[id];
+    state.itemChanges[id] = {
+      fields: union(prev && prev.fields, fields),
+      isNew: Boolean((prev && prev.isNew) || isNew)
+    };
     state.deletedItemIds = state.deletedItemIds.filter((d) => d !== id);
   }
 
-  function markItemDeleted(id) {
-    if (!state.deletedItemIds.includes(id)) state.deletedItemIds.push(id);
-    state.dirtyItemIds = state.dirtyItemIds.filter((d) => d !== id);
-  }
-
-  function markPlanDirty(slot) {
-    if (!state.dirtyPlanSlots.includes(slot)) state.dirtyPlanSlots.push(slot);
+  function recordPlanChange(slot, fields) {
+    const prev = state.planChanges[slot];
+    state.planChanges[slot] = { fields: union(prev && prev.fields, fields) };
   }
 
   function pendingCount() {
-    return state.dirtyItemIds.length + state.deletedItemIds.length + state.dirtyPlanSlots.length;
+    return Object.keys(state.itemChanges).length
+      + state.deletedItemIds.length
+      + Object.keys(state.planChanges).length;
   }
 
-  function scheduleAutoSync() {
+  // Speichern, neu zeichnen, Sync anstoßen — nach jeder Nutzeraktion.
+  function commit({ sync = true } = {}) {
+    saveState();
+    render();
+    if (sync) scheduleAutoSync();
+  }
+
+  function findItem(id) {
+    return state.items.find((i) => i.id === id) || null;
+  }
+
+  // Einziger Weg, ein bestehendes Item zu ändern: setzt updated_at und merkt sich die Felder.
+  function updateItem(id, patch) {
+    const item = findItem(id);
+    if (!item) return null;
+    const changed = Object.keys(patch).filter((k) => ITEM_FIELDS.includes(k) && item[k] !== patch[k]);
+    if (!changed.length) return item;
+    for (const k of changed) item[k] = patch[k];
+    item.updated_at = nowIso();
+    recordItemChange(id, changed);
+    return item;
+  }
+
+  function addItem(fields) {
+    const item = {
+      id: fields.id,
+      name: fields.name,
+      master_group: fields.master_group || 'Rezept / Einmalig',
+      aisle: fields.aisle || '3. Trockensortiment & Backwaren',
+      channel: fields.channel || 'supermarkt',
+      status: fields.status || 'needed',
+      qty: fields.qty || '',
+      unit: fields.unit || '',
+      note: fields.note || '',
+      is_master: Boolean(fields.is_master),
+      updated_at: nowIso()
+    };
+    state.items.push(item);
+    recordItemChange(item.id, ITEM_FIELDS, true);
+    return item;
+  }
+
+  // Entfernt Items lokal und merkt die Löschung für den Server vor.
+  // Gibt Undo-Records zurück (siehe restoreItems).
+  function removeItems(ids) {
+    const records = [];
+    for (const id of ids) {
+      const index = state.items.findIndex((i) => i.id === id);
+      if (index < 0) continue;
+      const item = state.items[index];
+      const prevChange = state.itemChanges[id] ? structuredClone(state.itemChanges[id]) : null;
+      const inflightChange = state.inflight && state.inflight.itemChanges[id]
+        ? structuredClone(state.inflight.itemChanges[id])
+        : null;
+      delete state.itemChanges[id];
+      // Nie gesyncte Items müssen dem Server nicht gelöscht gemeldet werden.
+      const queueDeletion = !(prevChange && prevChange.isNew && !inflightChange);
+      if (queueDeletion && !state.deletedItemIds.includes(id)) state.deletedItemIds.push(id);
+      state.items.splice(index, 1);
+      records.push({ item: structuredClone(item), index, prevChange, inflightChange, queueDeletion });
+    }
+    return records;
+  }
+
+  // Vom Server per Namen gemergte IDs (alt -> neu), damit offene Undo-Records gültig bleiben.
+  const idAliases = new Map();
+  function resolveId(id) {
+    let cur = id;
+    for (let i = 0; i < 10 && idAliases.has(cur); i++) cur = idAliases.get(cur);
+    return cur;
+  }
+
+  function mergeChange(a, b) {
+    if (!a && !b) return null;
+    return {
+      fields: union(a && a.fields, b && b.fields),
+      isNew: Boolean((a && a.isNew) || (b && b.isNew))
+    };
+  }
+
+  // Undo: stellt entfernte Items wieder her bzw. setzt geänderte Felder zurück.
+  // snapshots: [{ item, fields?, index?, prevChange?, inflightChange?, queueDeletion? }]
+  // `fields` begrenzt das Zurücksetzen auf die Felder, die die Aktion geändert hat
+  // (sonst würden zwischenzeitliche Gemini-Änderungen an anderen Feldern überschrieben).
+  function restoreItems(snapshots) {
+    for (const snap of [...snapshots].reverse()) {
+      const original = snap.item;
+      const id = resolveId(original.id);
+      const existing = findItem(id);
+      if (existing) {
+        const patch = {};
+        for (const f of snap.fields || ITEM_FIELDS) patch[f] = original[f];
+        updateItem(id, patch);
+        continue;
+      }
+      const index = Math.min(snap.index ?? state.items.length, state.items.length);
+      state.items.splice(index, 0, { ...original, id, updated_at: nowIso() });
+      // Änderungen, die vor dem Löschen offen oder unterwegs waren (Request evtl. fehlgeschlagen):
+      // erneut senden ist idempotent.
+      const pending = mergeChange(snap.prevChange, snap.inflightChange);
+      if (state.deletedItemIds.includes(id)) {
+        // Löschung noch nicht gesendet -> einfach zurücknehmen
+        state.deletedItemIds = state.deletedItemIds.filter((d) => d !== id);
+        if (pending) state.itemChanges[id] = mergeChange(state.itemChanges[id], pending);
+      } else if (snap.queueDeletion) {
+        // Löschung ist schon beim Server (oder unterwegs) -> neu anlegen (gleiche ID)
+        recordItemChange(id, ITEM_FIELDS, true);
+      } else if (pending) {
+        state.itemChanges[id] = mergeChange(state.itemChanges[id], pending);
+      }
+    }
+  }
+
+  function showUndoToast(msg, snapshots) {
+    showToast(msg, UNDO_TOAST_MS, {
+      label: 'Rückgängig',
+      fn: () => {
+        restoreItems(snapshots);
+        commit();
+        showToast('Wiederhergestellt.');
+      }
+    });
+  }
+
+  function scheduleAutoSync(delay = AUTO_SYNC_DELAY_MS) {
     if (!hasSyncConfig() || !navigator.onLine) {
       renderSyncStatus();
       return;
     }
+    if (isSyncing) {
+      // Nicht verlieren: wird im finally von syncWithServer() nachgeholt.
+      resyncRequested = true;
+      renderSyncStatus();
+      return;
+    }
     clearTimeout(syncTimer);
-    syncTimer = setTimeout(() => syncWithServer({ silent: true }), 1800);
+    syncTimer = setTimeout(() => syncWithServer({ silent: true }), delay);
   }
 
   // --- Initial Seed ---
@@ -158,16 +351,156 @@
     const token = state.settings.apiToken.trim();
     if (!url || !token) throw new Error('Sync-URL oder Token fehlt.');
 
-    const res = await fetch(url, {
-      method: 'POST',
-      headers: { 'Content-Type': 'text/plain;charset=utf-8' },
-      body: JSON.stringify({ ...payload, token })
-    });
+    // Timeout: im Supermarkt ist navigator.onLine oft true, obwohl kaum Netz da ist.
+    // Er gilt bis die Antwort komplett gelesen ist (nicht nur bis zu den Headern).
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), SYNC_TIMEOUT_MS);
+    const networkError = (err) => {
+      const e = new Error(err && err.name === 'AbortError' ? 'Zeitüberschreitung' : 'Netzwerkfehler');
+      e.retryable = true;
+      return e;
+    };
+    try {
+      let res;
+      try {
+        res = await fetch(url, {
+          method: 'POST',
+          headers: { 'Content-Type': 'text/plain;charset=utf-8' },
+          body: JSON.stringify({ ...payload, token }),
+          signal: controller.signal
+        });
+      } catch (err) {
+        throw networkError(err);
+      }
 
-    if (!res.ok) throw new Error(`HTTP ${res.status}`);
-    const data = await res.json();
-    if (!data.ok) throw new Error(data.error || 'Unbekannter API-Fehler');
-    return data;
+      if (!res.ok) {
+        const e = new Error(`HTTP ${res.status}`);
+        e.retryable = res.status >= 500 || res.status === 429;
+        throw e;
+      }
+      let text;
+      try {
+        text = await res.text();
+      } catch (err) {
+        throw networkError(err);
+      }
+      let data;
+      try {
+        data = JSON.parse(text);
+      } catch {
+        throw new Error('Antwort ist kein JSON (Web-App-Zugriff auf „Jeder“ gestellt?)');
+      }
+      if (!data.ok) {
+        const e = new Error(data.error || 'Unbekannter API-Fehler');
+        e.retryable = Boolean(data.retryable);
+        throw e;
+      }
+      return data;
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  // Nach einem fehlgeschlagenen (oder durch App-Kill unterbrochenen) Request die
+  // gesendeten Änderungen wieder in die Warteschlange legen. Erneutes Senden ist
+  // idempotent (feldweise Patches, Client-IDs, Löschen per ID).
+  function restoreInflight() {
+    const inf = state.inflight;
+    if (!inf) return;
+    for (const [id, ch] of Object.entries(inf.itemChanges || {})) {
+      if (!findItem(id)) continue; // inzwischen lokal gelöscht -> Löschung ist vorgemerkt
+      const cur = state.itemChanges[id];
+      state.itemChanges[id] = {
+        fields: union(cur && cur.fields, ch.fields),
+        isNew: Boolean((cur && cur.isNew) || ch.isNew)
+      };
+    }
+    for (const id of inf.deletedItemIds || []) {
+      if (findItem(id)) continue; // per Undo wiederhergestellt
+      if (!state.deletedItemIds.includes(id)) state.deletedItemIds.push(id);
+    }
+    for (const [slot, ch] of Object.entries(inf.planChanges || {})) {
+      const cur = state.planChanges[slot];
+      state.planChanges[slot] = { fields: union(cur && cur.fields, ch.fields) };
+    }
+    state.inflight = null;
+  }
+
+  const pick = (obj, fields) => Object.fromEntries(fields.map((f) => [f, obj[f]]));
+
+  // Server-Stand übernehmen und Änderungen darüberlegen, die während des Requests
+  // lokal entstanden sind (die gesendeten stehen in state.inflight und sind jetzt erledigt).
+  // Gibt die Namen von Items zurück, deren lokale Änderung verworfen wurde, weil sie im
+  // Sheet gelöscht wurden.
+  function applyServerResponse(data) {
+    const dropped = (data.skipped || []).map((s) => s.name || s.id);
+
+    // 1. Vom Server per Namen gemergte Items: lokale IDs umschreiben
+    const idMap = data.idMap || {};
+    for (const [oldId, newId] of Object.entries(idMap)) {
+      idAliases.set(oldId, newId);
+      const local = findItem(oldId);
+      if (local) {
+        state.items = state.items.filter((i) => i.id !== newId || i === local);
+        local.id = newId;
+      }
+      if (state.itemChanges[oldId]) {
+        const ch = state.itemChanges[oldId];
+        delete state.itemChanges[oldId];
+        const cur = state.itemChanges[newId];
+        state.itemChanges[newId] = { fields: union(cur && cur.fields, ch.fields), isNew: false };
+      }
+      state.deletedItemIds = state.deletedItemIds.map((d) => (d === oldId ? newId : d));
+    }
+
+    // 2. Items: Server als Basis, offene lokale Feld-Änderungen darüber
+    if (Array.isArray(data.items)) {
+      const localById = new Map(state.items.map((i) => [i.id, i]));
+      const deleted = new Set(state.deletedItemIds);
+      const merged = [];
+      const seen = new Set();
+      for (const srv of data.items) {
+        if (!srv || !srv.id || deleted.has(srv.id) || seen.has(srv.id)) continue;
+        seen.add(srv.id);
+        const ch = state.itemChanges[srv.id];
+        const local = localById.get(srv.id);
+        merged.push(ch && local
+          ? { ...srv, ...pick(local, ch.fields), updated_at: local.updated_at }
+          : srv);
+      }
+      for (const [id, ch] of Object.entries(state.itemChanges)) {
+        if (seen.has(id)) continue;
+        const local = localById.get(id);
+        if (!local) {
+          delete state.itemChanges[id];
+        } else if (ch.isNew) {
+          merged.push(local); // neu angelegt, noch nicht beim Server
+        } else {
+          // Im Sheet gelöscht, während hier eine Änderung offen war -> Löschung gewinnt
+          dropped.push(local.name);
+          delete state.itemChanges[id];
+        }
+      }
+      state.items = merged;
+    }
+
+    // 3. Wochenplan analog
+    if (Array.isArray(data.wochenplan) && data.wochenplan.length) {
+      const localBySlot = new Map(state.wochenplan.map((w) => [w.slot, w]));
+      const seen = new Set();
+      const merged = data.wochenplan.map((srv) => {
+        seen.add(srv.slot);
+        const ch = state.planChanges[srv.slot];
+        const local = localBySlot.get(srv.slot);
+        return ch && local ? { ...srv, ...pick(local, ch.fields), updated_at: local.updated_at } : srv;
+      });
+      for (const slot of Object.keys(state.planChanges)) {
+        if (!seen.has(slot) && localBySlot.has(slot)) merged.push(localBySlot.get(slot));
+      }
+      state.wochenplan = merged;
+    }
+
+    return dropped;
   }
 
   async function syncWithServer({ silent = false, forcePull = false } = {}) {
@@ -177,55 +510,101 @@
     }
     if (!navigator.onLine) {
       if (!silent) showToast('Offline — Änderungen sind lokal gespeichert.');
-      renderSyncStatus('dirty');
+      renderSyncStatus();
       return;
     }
-    if (isSyncing) return;
+    if (isSyncing) {
+      // Trigger merken statt verwerfen — wird nach dem laufenden Request nachgeholt.
+      resyncRequested = true;
+      if (forcePull) forcePullRequested = true;
+      if (!silent) showToast('Sync läuft bereits — wird direkt danach wiederholt.');
+      return;
+    }
 
+    clearTimeout(syncTimer);
     isSyncing = true;
-    renderSyncStatus('syncing');
+    resyncRequested = false;
+
+    // Alles Offene wandert in "inflight". Änderungen während des Requests landen
+    // in frischen Warteschlangen und werden danach über den Server-Stand gelegt.
+    state.inflight = {
+      itemChanges: state.itemChanges,
+      planChanges: state.planChanges,
+      deletedItemIds: state.deletedItemIds
+    };
+    state.itemChanges = {};
+    state.planChanges = {};
+    state.deletedItemIds = [];
+    saveState();
+    renderSyncStatus();
     $('btnSync').classList.add('spinning');
 
+    const inf = state.inflight;
+    const upserts = [];
+    for (const [id, ch] of Object.entries(inf.itemChanges)) {
+      const item = findItem(id);
+      if (item) upserts.push({ ...item, _changed: ch.fields, _new: ch.isNew });
+    }
+    const wochenplanUpserts = [];
+    for (const [slot, ch] of Object.entries(inf.planChanges)) {
+      const entry = state.wochenplan.find((w) => w.slot === slot);
+      if (entry) wochenplanUpserts.push({ ...entry, _changed: ch.fields });
+    }
+
+    let succeeded = false;
+    let error = null;
     try {
-      let data;
-      if (forcePull) {
-        data = await apiCall({ action: 'pull' });
-      } else {
-        const upserts = state.items.filter((i) => state.dirtyItemIds.includes(i.id));
-        const deletions = [...state.deletedItemIds];
-        const wochenplanUpserts = state.wochenplan.filter((w) => state.dirtyPlanSlots.includes(w.slot));
+      const data = forcePull
+        ? await apiCall({ action: 'pull' }) // bewusst: die inflight-Änderungen werden verworfen
+        : await apiCall({
+            action: 'sync',
+            upserts,
+            deletions: [...inf.deletedItemIds],
+            wochenplanUpserts
+          });
 
-        data = await apiCall({
-          action: 'sync',
-          upserts,
-          deletions,
-          wochenplanUpserts
-        });
-      }
-
-      if (Array.isArray(data.items)) {
-        state.items = data.items;
-      }
-      if (Array.isArray(data.wochenplan) && data.wochenplan.length) {
-        state.wochenplan = data.wochenplan;
-      }
-
-      state.dirtyItemIds = [];
-      state.deletedItemIds = [];
-      state.dirtyPlanSlots = [];
+      state.inflight = null;
+      const dropped = applyServerResponse(data);
       state.lastSyncAt = data.serverTime || nowIso();
+      lastSyncError = null;
+      retryAttempt = 0;
+      succeeded = true;
       saveState();
       render();
 
-      if (!silent) showToast('Mit Einkaufsplaner DB synchronisiert.');
+      if (dropped.length) {
+        showToast(`Im Sheet gelöscht: ${dropped.join(', ')} — lokale Änderung verworfen.`, 5000);
+      } else if (!silent) {
+        showToast('Mit Einkaufsplaner DB synchronisiert.');
+      }
     } catch (err) {
       console.error('Sync fehlgeschlagen:', err);
-      renderSyncStatus('error');
+      error = err;
+      lastSyncError = err;
+      restoreInflight();
+      saveState();
       if (!silent) showToast(`Sync-Fehler: ${err.message}`, 4000);
     } finally {
       isSyncing = false;
       $('btnSync').classList.remove('spinning');
+      const followUp = resyncRequested;
+      const followUpForce = forcePullRequested;
+      resyncRequested = false;
+      forcePullRequested = false;
       renderSyncStatus();
+      maybeApplyAppUpdate();
+
+      if (followUpForce) {
+        syncWithServer({ silent: false, forcePull: true });
+      } else if (succeeded) {
+        // Edits aus der Flugphase und Trigger (manueller Sync, Resume) sofort nachholen.
+        if (pendingCount() > 0 || followUp) scheduleAutoSync(FOLLOW_UP_SYNC_DELAY_MS);
+      } else if (error && error.retryable && (pendingCount() > 0 || followUp)) {
+        // Netz-/Timeout-/Lock-Fehler: Retry mit Backoff (5 s, 30 s, dann alle 2 min)
+        const delay = RETRY_DELAYS_MS[Math.min(retryAttempt, RETRY_DELAYS_MS.length - 1)];
+        retryAttempt += 1;
+        scheduleAutoSync(delay);
+      }
     }
   }
 
@@ -264,36 +643,18 @@
 
   // --- Item Mutations ---
   function toggleCheckItem(id) {
-    const item = state.items.find((i) => i.id === id);
+    const item = findItem(id);
     if (!item) return;
-    item.status = (item.status === 'needed' || item.status === 'bought') ? 'stock' : 'needed';
-    item.updated_at = nowIso();
-    markItemDirty(item.id);
-    saveState();
-    render();
-    scheduleAutoSync();
+    const next = (item.status === 'needed' || item.status === 'bought') ? 'stock' : 'needed';
+    updateItem(id, { status: next });
+    commit();
   }
 
   function toggleShopItem(id) {
-    const item = state.items.find((i) => i.id === id);
+    const item = findItem(id);
     if (!item) return;
-    item.status = item.status === 'bought' ? 'needed' : 'bought';
-    item.updated_at = nowIso();
-    markItemDirty(item.id);
-    saveState();
-    render();
-    scheduleAutoSync();
-  }
-
-  function toggleChannel(id) {
-    const item = state.items.find((i) => i.id === id);
-    if (!item) return;
-    item.channel = item.channel === 'online' ? 'supermarkt' : 'online';
-    item.updated_at = nowIso();
-    markItemDirty(item.id);
-    saveState();
-    render();
-    scheduleAutoSync();
+    updateItem(id, { status: item.status === 'bought' ? 'needed' : 'bought' });
+    commit();
   }
 
   function finishShopping() {
@@ -303,38 +664,21 @@
     );
     if (!bought.length) return;
 
-    const scopeLabel = activeChannel === 'all'
-      ? 'alle abgehakten Artikel'
-      : `alle abgehakten ${activeChannel === 'online' ? 'Online' : 'Supermarkt'}-Artikel`;
-
-    if (!confirm(`${bought.length} Artikel abschließen (${scopeLabel})? Nicht abgehakte Artikel bleiben offen.`)) {
-      return;
-    }
-
-    const ts = nowIso();
-    const toRemoveIds = new Set();
-
+    // Statt confirm(): sofort ausführen, mit Rückgängig-Option
+    const snapshots = [];
+    const toRemove = [];
     for (const item of bought) {
       if (item.is_master) {
-        item.status = 'stock';
-        item.qty = '';
-        item.unit = '';
-        item.updated_at = ts;
-        markItemDirty(item.id);
+        snapshots.push({ item: structuredClone(item), fields: ['status', 'qty', 'unit'] });
+        updateItem(item.id, { status: 'stock', qty: '', unit: '' });
       } else {
-        toRemoveIds.add(item.id);
-        markItemDeleted(item.id);
+        toRemove.push(item.id);
       }
     }
+    snapshots.push(...removeItems(toRemove));
 
-    if (toRemoveIds.size > 0) {
-      state.items = state.items.filter((i) => !toRemoveIds.has(i.id));
-    }
-
-    saveState();
-    render();
-    showToast(`${bought.length} Artikel abgeschlossen.`);
-    scheduleAutoSync();
+    commit();
+    showUndoToast(`${bought.length} Artikel abgeschlossen.`, snapshots);
   }
 
   // --- Rendering ---
@@ -348,7 +692,7 @@
       meta.textContent = 'Synchronisiere…';
       return;
     }
-    if (forcedState === 'error') {
+    if (forcedState === 'error' || (lastSyncError && navigator.onLine && hasSyncConfig())) {
       dot.classList.add('error');
       meta.textContent = 'Sync-Fehler (lokal gespeichert)';
       return;
@@ -431,15 +775,13 @@
                       <div class="item-name-line">
                         <span class="item-name">${escapeHtml(item.name)}</span>
                         ${qtyText ? `<span class="item-qty">${escapeHtml(qtyText)}</span>` : ''}
+                        ${item.channel === 'online' ? '<span class="channel-tag">Online</span>' : ''}
                       </div>
                       ${noteParts.length ? `<div class="item-note">${escapeHtml(noteParts.join(' · '))}</div>` : ''}
                     </div>
                   </div>
                   <div class="item-actions">
-                    <button class="channel-pill ${item.channel === 'online' ? 'online' : ''}" data-toggle-channel="${escapeHtml(item.id)}" type="button" title="Kanal wechseln">
-                      ${item.channel === 'online' ? 'Online' : 'Markt'}
-                    </button>
-                    <button class="mini-btn" data-edit-item="${escapeHtml(item.id)}" type="button" aria-label="Bearbeiten" title="Bearbeiten">✎</button>
+                    <button class="mini-btn" data-edit-item="${escapeHtml(item.id)}" type="button" aria-label="${escapeHtml(item.name)} bearbeiten" title="Bearbeiten">✎</button>
                   </div>
                 </div>
               `;
@@ -525,15 +867,13 @@
                       <div class="item-name-line">
                         <span class="item-name">${escapeHtml(item.name)}</span>
                         ${qtyText ? `<span class="item-qty">${escapeHtml(qtyText)}</span>` : ''}
+                        ${item.channel === 'online' ? '<span class="channel-tag">Online</span>' : ''}
                       </div>
                       ${item.note ? `<div class="item-note">${escapeHtml(item.note)}</div>` : ''}
                     </div>
                   </div>
                   <div class="item-actions">
-                    <button class="channel-pill ${item.channel === 'online' ? 'online' : ''}" data-toggle-channel="${escapeHtml(item.id)}" type="button" title="Kanal wechseln">
-                      ${item.channel === 'online' ? 'Online' : 'Markt'}
-                    </button>
-                    <button class="mini-btn" data-edit-item="${escapeHtml(item.id)}" type="button" aria-label="Bearbeiten" title="Bearbeiten">✎</button>
+                    <button class="mini-btn" data-edit-item="${escapeHtml(item.id)}" type="button" aria-label="${escapeHtml(item.name)} bearbeiten" title="Bearbeiten">✎</button>
                   </div>
                 </div>
               `;
@@ -584,6 +924,7 @@
 
   function closeModal(id) {
     $(id).classList.add('hidden');
+    maybeApplyAppUpdate();
   }
 
   function openItemModal(item = null) {
@@ -653,9 +994,6 @@
         renderCheckMode();
         return;
       }
-      const chBtn = e.target.closest('[data-toggle-channel]');
-      if (chBtn) return toggleChannel(chBtn.dataset.toggleChannel);
-
       const editBtn = e.target.closest('[data-edit-item]');
       if (editBtn) {
         const item = state.items.find((i) => i.id === editBtn.dataset.editItem);
@@ -696,11 +1034,10 @@
 
       if (existing) {
         const wasNeeded = existing.status === 'needed';
-        existing.status = 'needed';
-        if (parsed.qty) existing.qty = parsed.qty;
-        if (parsed.unit) existing.unit = parsed.unit;
-        existing.updated_at = nowIso();
-        markItemDirty(existing.id);
+        const patch = { status: 'needed' };
+        if (parsed.qty) patch.qty = parsed.qty;
+        if (parsed.unit) patch.unit = parsed.unit;
+        updateItem(existing.id, patch);
         showToast(wasNeeded
           ? `„${existing.name}“ steht bereits auf der Liste (aktualisiert).`
           : `„${existing.name}“ aus Vorräten auf die Liste gesetzt.`
@@ -710,7 +1047,7 @@
         const defaultChannel = state.ui.channelFilter === 'online'
           ? 'online'
           : (aisle === '4. Drogerie, Waschmittel & Haushalt' ? 'online' : 'supermarkt');
-        const newItem = {
+        const newItem = addItem({
           id: makeSlugId('r', parsed.name),
           name: parsed.name,
           master_group: 'Rezept / Einmalig',
@@ -719,25 +1056,16 @@
           status: 'needed',
           qty: parsed.qty,
           unit: parsed.unit,
-          note: '',
-          is_master: false,
-          updated_at: nowIso()
-        };
-        state.items.push(newItem);
-        markItemDirty(newItem.id);
+          is_master: false
+        });
         showToast(`„${newItem.name}“ hinzugefügt.`);
       }
 
       input.value = '';
-      saveState();
-      render();
-      scheduleAutoSync();
+      commit();
     });
 
     $('shopList').addEventListener('click', (e) => {
-      const chBtn = e.target.closest('[data-toggle-channel]');
-      if (chBtn) return toggleChannel(chBtn.dataset.toggleChannel);
-
       const editBtn = e.target.closest('[data-edit-item]');
       if (editBtn) {
         const item = state.items.find((i) => i.id === editBtn.dataset.editItem);
@@ -770,32 +1098,29 @@
       if (!name) return;
 
       if (id) {
-        const item = state.items.find((i) => i.id === id);
-        if (item) {
-          item.name = name;
-          item.qty = $('fQty').value.trim();
-          item.unit = $('fUnit').value.trim();
-          item.note = $('fNote').value.trim();
-          item.aisle = $('fAisle').value;
-          item.channel = $('fChannel').value;
-          item.master_group = $('fGroup').value;
-          item.is_master = $('fIsMaster').checked;
-          item.updated_at = nowIso();
-          markItemDirty(item.id);
-        }
+        // Nur tatsächlich geänderte Felder werden als Änderung gemerkt (updateItem vergleicht).
+        updateItem(id, {
+          name,
+          qty: $('fQty').value.trim(),
+          unit: $('fUnit').value.trim(),
+          note: $('fNote').value.trim(),
+          aisle: $('fAisle').value,
+          channel: $('fChannel').value,
+          master_group: $('fGroup').value,
+          is_master: $('fIsMaster').checked
+        });
       } else {
         const dup = findExistingByName(name);
         if (dup) {
-          dup.status = 'needed';
-          if ($('fQty').value.trim()) dup.qty = $('fQty').value.trim();
-          if ($('fUnit').value.trim()) dup.unit = $('fUnit').value.trim();
-          if ($('fNote').value.trim()) dup.note = $('fNote').value.trim();
-          dup.updated_at = nowIso();
-          markItemDirty(dup.id);
+          const patch = { status: 'needed' };
+          if ($('fQty').value.trim()) patch.qty = $('fQty').value.trim();
+          if ($('fUnit').value.trim()) patch.unit = $('fUnit').value.trim();
+          if ($('fNote').value.trim()) patch.note = $('fNote').value.trim();
+          updateItem(dup.id, patch);
           showToast(`„${dup.name}“ existierte bereits — aktualisiert & auf die Liste gesetzt.`);
         } else {
           const isMaster = $('fIsMaster').checked;
-          const newItem = {
+          addItem({
             id: makeSlugId(isMaster ? 'm' : 'r', name),
             name,
             master_group: $('fGroup').value,
@@ -805,33 +1130,23 @@
             qty: $('fQty').value.trim(),
             unit: $('fUnit').value.trim(),
             note: $('fNote').value.trim(),
-            is_master: isMaster,
-            updated_at: nowIso()
-          };
-          state.items.push(newItem);
-          markItemDirty(newItem.id);
+            is_master: isMaster
+          });
         }
       }
 
-      saveState();
       closeModal('itemModal');
-      render();
-      scheduleAutoSync();
+      commit();
     });
 
     $('btnDeleteItem').addEventListener('click', () => {
       const id = $('fId').value.trim();
-      const item = state.items.find((i) => i.id === id);
+      const item = findItem(id);
       if (!item) return;
-      if (!confirm(`„${item.name}“ wirklich löschen?`)) return;
-
-      state.items = state.items.filter((i) => i.id !== id);
-      markItemDeleted(id);
-      saveState();
+      const snapshots = removeItems([id]);
       closeModal('itemModal');
-      render();
-      showToast(`„${item.name}“ gelöscht.`);
-      scheduleAutoSync();
+      commit();
+      showUndoToast(`„${item.name}“ gelöscht.`, snapshots);
     });
 
     // Plan form submit
@@ -840,11 +1155,17 @@
       const slot = $('pSlot').value;
       const entry = state.wochenplan.find((w) => w.slot === slot);
       if (entry) {
-        entry.dish = $('pDish').value.trim();
-        entry.portions = $('pPortions').value.trim() || '2';
-        entry.notes = $('pNotes').value.trim();
-        entry.updated_at = nowIso();
-        markPlanDirty(slot);
+        const patch = {
+          dish: $('pDish').value.trim(),
+          portions: $('pPortions').value.trim() || '2',
+          notes: $('pNotes').value.trim()
+        };
+        const changed = PLAN_FIELDS.filter((f) => entry[f] !== patch[f]);
+        if (changed.length) {
+          Object.assign(entry, patch);
+          entry.updated_at = nowIso();
+          recordPlanChange(slot, changed);
+        }
         saveState();
         closeModal('planModal');
         renderWochenplan();
@@ -902,8 +1223,12 @@
         if (!Array.isArray(data.items)) throw new Error('Ungültiges JSON-Format');
         state.items = data.items;
         if (Array.isArray(data.wochenplan)) state.wochenplan = data.wochenplan;
-        state.dirtyItemIds = state.items.map((i) => i.id);
-        state.dirtyPlanSlots = state.wochenplan.map((w) => w.slot);
+        state.itemChanges = Object.fromEntries(
+          state.items.map((i) => [i.id, { fields: [...ITEM_FIELDS], isNew: true }])
+        );
+        state.planChanges = Object.fromEntries(
+          state.wochenplan.map((w) => [w.slot, { fields: [...PLAN_FIELDS] }])
+        );
         saveState();
         closeModal('settingsModal');
         render();
@@ -935,10 +1260,57 @@
     });
   }
 
+  // --- App-Updates (Service Worker) ---
+  let appUpdatePending = false;
+  let swRegistration = null;
+
+  // Neue Version erst laden, wenn der Nutzer gerade nichts tut (kein Modal, keine Eingabe, kein Sync).
+  // Alle Daten liegen bereits in localStorage, ein Reload verliert also nichts.
+  function maybeApplyAppUpdate() {
+    if (!appUpdatePending) return;
+    const modalOpen = document.querySelector('.modal-backdrop:not(.hidden)');
+    const el = document.activeElement;
+    const typing = el && /^(INPUT|TEXTAREA|SELECT)$/.test(el.tagName) && el.value;
+    const quickAddDraft = $('quickAddInput').value.trim();
+    if (isSyncing || modalOpen || typing || quickAddDraft || undoToastActive) return;
+    appUpdatePending = false;
+    window.location.reload();
+  }
+
+  function registerServiceWorker() {
+    if (!('serviceWorker' in navigator)) return;
+    // Bei der Erstinstallation übernimmt der SW die Seite einmal (clients.claim) — das ist kein Update.
+    let ignoreNextControllerChange = !navigator.serviceWorker.controller;
+
+    navigator.serviceWorker.addEventListener('controllerchange', () => {
+      if (ignoreNextControllerChange) {
+        ignoreNextControllerChange = false;
+        return;
+      }
+      appUpdatePending = true;
+      maybeApplyAppUpdate();
+    });
+
+    navigator.serviceWorker
+      .register('./sw.js', { updateViaCache: 'none' })
+      .then((reg) => { swRegistration = reg; })
+      .catch(() => {});
+
+    // iOS/Android-PWAs werden oft nur "resumed" statt neu geladen -> dann aktiv auf Updates prüfen.
+    document.addEventListener('visibilitychange', () => {
+      if (document.visibilityState !== 'visible') return;
+      if (swRegistration && navigator.onLine) swRegistration.update().catch(() => {});
+      maybeApplyAppUpdate();
+    });
+  }
+
   // --- Boot ---
   async function init() {
-    if ('serviceWorker' in navigator) {
-      navigator.serviceWorker.register('./sw.js').catch(() => {});
+    registerServiceWorker();
+    if (state.inflight) {
+      // App wurde mitten im Sync beendet: Ergebnis unbekannt -> erneut senden (idempotent)
+      restoreInflight();
+      saveState();
     }
     await ensureSeedData();
     bindEvents();
