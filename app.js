@@ -509,9 +509,11 @@
   // Automatischer Sync beim Zurückkehren in die App / wenn das Netz zurück ist.
   // Ohne lokale Änderungen höchstens alle 30 s — vermeidet Sync-Stürme beim App-Wechsel.
   function autoSync() {
-    if (!hasSyncConfig() || !navigator.onLine) return;
     const recentlySynced = Date.now() - lastSyncDoneAt < MIN_AUTO_PULL_INTERVAL_MS;
-    if (pendingCount() === 0 && recentlySynced && !lastSyncError) return;
+    if (!hasSyncConfig() || !navigator.onLine || (pendingCount() === 0 && recentlySynced && !lastSyncError)) {
+      renderSyncStatus(); // Anzeige trotzdem aktualisieren (z. B. "Offline" -> "Synchronisiert")
+      return;
+    }
     syncWithServer({ silent: true });
   }
 
@@ -622,18 +624,27 @@
   }
 
   // --- Smart Deduplication ---
-  // Einfache deutsche Plural-/Endungs-Reduktion für den Duplikat-Abgleich:
-  // "Zitronen" ~ "Zitrone", "Eier" ~ "Ei", "Nudeln" ~ "Nudel", "Tomaten" ~ "Tomate".
-  function stemName(normalized) {
-    return normalized
-      .split(' ')
-      .map((w) => {
-        for (const suffix of ['en', 'er', 'n', 'e', 's']) {
-          if (w.endsWith(suffix) && w.length - suffix.length >= 3) return w.slice(0, -suffix.length);
-        }
-        return w;
-      })
-      .join(' ');
+  // Singular/Plural-Abgleich: Ein Wort gilt als Pluralform des anderen, wenn es genau
+  // eine typische Plural-Endung mehr hat ("Zitrone"/"Zitronen", "Kartoffel"/"Kartoffeln",
+  // "Brot"/"Brote"). Die Endung "-er" ist bewusst nicht dabei ("Butt" ≠ "Butter");
+  // unregelmäßige Fälle stehen in PLURAL_EXCEPTIONS ("Ei"/"Eier", aber nicht "Eis").
+  const PLURAL_SUFFIXES = ['n', 'en', 'e', 's', 'nen'];
+  const PLURAL_EXCEPTIONS = { ei: 'eier' };
+
+  function isPluralOf(base, plural) {
+    if (PLURAL_EXCEPTIONS[base] === plural) return true;
+    return base.length >= 3 && PLURAL_SUFFIXES.some((suffix) => base + suffix === plural);
+  }
+
+  function sameWordForm(a, b) {
+    return a === b || isPluralOf(a, b) || isPluralOf(b, a);
+  }
+
+  // Vergleicht normalisierte Namen Wort für Wort (gleiche Wortanzahl).
+  function namesMatch(a, b) {
+    const wa = a.split(' ');
+    const wb = b.split(' ');
+    return wa.length === wb.length && wa.every((w, i) => sameWordForm(w, wb[i]));
   }
 
   // Sucht einen bestehenden Artikel: 1. exakter Name, 2. Singular/Plural-Variante,
@@ -644,13 +655,12 @@
     const exact = state.items.find((item) => normalizeName(item.name) === target);
     if (exact) return exact;
 
-    const stem = stemName(target);
-    const byStem = state.items.find((item) => stemName(normalizeName(item.name)) === stem);
-    if (byStem) return byStem;
+    const byForm = state.items.find((item) => namesMatch(normalizeName(item.name), target));
+    if (byForm) return byForm;
 
     return state.items.find((item) =>
       /[/&]/.test(item.name) &&
-      item.name.split(/[/&]/).some((part) => stemName(normalizeName(part)) === stem)
+      item.name.split(/[/&]/).some((part) => namesMatch(normalizeName(part), target))
     ) || null;
   }
 
@@ -1083,8 +1093,10 @@
       const raw = input.value.trim();
       if (!raw) return;
 
-      const parsed = parseQuickInput(raw);
-      const existing = findExistingByName(parsed.name);
+      // Heißt ein Artikel exakt wie die Eingabe (z. B. "Vitamin B 12"), nicht als Menge zerlegen.
+      const exactItem = state.items.find((i) => normalizeName(i.name) === normalizeName(raw));
+      const parsed = exactItem ? { qty: '', unit: '', name: exactItem.name } : parseQuickInput(raw);
+      const existing = exactItem || findExistingByName(parsed.name);
 
       if (existing) {
         const wasNeeded = existing.status === 'needed';
