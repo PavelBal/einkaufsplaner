@@ -1,6 +1,6 @@
 // WICHTIG: Bei JEDEM Deploy (Änderung an HTML/CSS/JS/JSON) hochzählen.
 // Nur eine geänderte sw.js löst auf den Geräten ein sauberes, atomares Update aus.
-const CACHE_VERSION = 'v4';
+const CACHE_VERSION = 'v5';
 const CACHE_NAME = `einkaufsplaner-${CACHE_VERSION}`;
 const APP_SHELL = [
   './',
