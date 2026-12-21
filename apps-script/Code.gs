@@ -15,7 +15,7 @@
  * UPDATE: Bereitstellen -> Bereitstellungen verwalten -> (Stift) -> Version: "Neue Version".
  *         So bleibt die /exec-URL gleich.
  *
- * SYNC-PROTOKOLL (seit API v2):
+ * SYNC-PROTOKOLL (API v3):
  * - Das Sheet wird nie komplett neu geschrieben. Es werden nur betroffene Zellen gepatcht,
  *   neue Zeilen angehängt und gelöschte Zeilen einzeln entfernt. Parallele Änderungen durch
  *   Gemini in anderen Zeilen/Spalten bleiben dadurch erhalten.
@@ -28,6 +28,10 @@
  *   in diese Zeile gemergt (Status + nicht-leere Menge/Einheit/Notiz). Die Zuordnung
  *   alte -> neue ID steht in `idMap`.
  * - Zeilen ohne `id` (z. B. von Gemini angelegt) bekommen automatisch eine ID.
+ * - Geschriebene Textzellen werden als "Nur Text" formatiert, damit Sheets z. B. "1,5"
+ *   oder "1/2" nicht in Zahlen/Datumswerte umwandelt. Gelesen wird der angezeigte Text.
+ * - Status/Kanal/Master werden beim Lesen vereinheitlicht (z. B. "Needed", "fehlt",
+ *   "gekauft", "Amazon", "ja") und in kanonischer Form ins Sheet zurückgeschrieben.
  */
 
 const FALLBACK_TOKEN = 'HIER-DEIN-GEHEIMES-TOKEN-EINTRAGEN';
@@ -44,8 +48,17 @@ const PLAN_HEADERS = ['slot', 'dish', 'portions', 'notes', 'updated_at'];
 const ITEM_EDITABLE = ['name', 'master_group', 'aisle', 'channel', 'status', 'qty', 'unit', 'note', 'is_master'];
 const PLAN_EDITABLE = ['dish', 'portions', 'notes'];
 
-const STATUS_VALUES = ['stock', 'needed', 'bought'];
-const CHANNEL_VALUES = ['supermarkt', 'online'];
+// Erlaubte Werte + Synonyme (normalisiert: klein, Umlaute ersetzt), z. B. von Gemini
+const STATUS_SYNONYMS = {
+  stock: ['stock', 'vorrat', 'vorraetig', 'vorhanden', 'da', 'lager', 'auf lager', 'in stock'],
+  needed: ['needed', 'need', 'fehlt', 'kaufen', 'einkaufen', 'brauche', 'benoetigt', 'todo', 'to do', 'offen', 'missing'],
+  bought: ['bought', 'gekauft', 'erledigt', 'im wagen', 'im korb', 'done']
+};
+const CHANNEL_SYNONYMS = {
+  supermarkt: ['supermarkt', 'supermarket', 'markt', 'laden', 'offline', 'store'],
+  online: ['online', 'amazon', 'dm', 'internet', 'web']
+};
+const TRUE_VALUES = ['TRUE', 'WAHR', 'JA', 'YES', 'Y', '1', 'X'];
 
 const ITEM_DEFAULTS = {
   master_group: 'Rezept / Einmalig',
@@ -79,7 +92,16 @@ function normalizeName_(str) {
 
 function toBool_(val) {
   if (typeof val === 'boolean') return val;
-  return String(val || '').trim().toUpperCase() === 'TRUE';
+  return TRUE_VALUES.indexOf(String(val === null || val === undefined ? '' : val).trim().toUpperCase()) >= 0;
+}
+
+function canonical_(synonyms, value) {
+  const n = normalizeName_(value);
+  const keys = Object.keys(synonyms);
+  for (let i = 0; i < keys.length; i++) {
+    if (synonyms[keys[i]].indexOf(n) >= 0) return keys[i];
+  }
+  return null;
 }
 
 function cellToString_(raw) {
@@ -93,14 +115,8 @@ function cellToString_(raw) {
 function cleanValue_(field, value) {
   if (field === 'is_master') return toBool_(value);
   const str = String(value === null || value === undefined ? '' : value).trim();
-  if (field === 'status') {
-    const s = str.toLowerCase();
-    return STATUS_VALUES.indexOf(s) >= 0 ? s : undefined;
-  }
-  if (field === 'channel') {
-    const c = str.toLowerCase();
-    return CHANNEL_VALUES.indexOf(c) >= 0 ? c : undefined;
-  }
+  if (field === 'status') return canonical_(STATUS_SYNONYMS, str) || undefined;
+  if (field === 'channel') return canonical_(CHANNEL_SYNONYMS, str) || undefined;
   if (field === 'name' && !str) return undefined;
   return str;
 }
@@ -113,6 +129,7 @@ function makeId_(name) {
 /**
  * Liest ein Tab als Tabelle mit Zeilennummern. Die Spaltenreihenfolge im Sheet ist egal,
  * Zuordnung erfolgt über die Kopfzeile. Das Schema wird NICHT verändert.
+ * Textfelder werden als angezeigter Text gelesen (deutsches "1,5" bleibt "1,5").
  */
 function readTable_(sheet, expectedHeaders, keyField) {
   const lastRow = sheet.getLastRow();
@@ -124,7 +141,9 @@ function readTable_(sheet, expectedHeaders, keyField) {
     return readTable_(sheet, expectedHeaders, keyField);
   }
 
-  const values = sheet.getRange(1, 1, lastRow, lastCol).getValues();
+  const range = sheet.getRange(1, 1, lastRow, lastCol);
+  const values = range.getValues();
+  const display = range.getDisplayValues();
   const headers = values[0].map((h) => String(h || '').trim().toLowerCase());
   const col = {};
   expectedHeaders.forEach((h) => { col[h] = headers.indexOf(h); });
@@ -137,12 +156,16 @@ function readTable_(sheet, expectedHeaders, keyField) {
     const raw = values[r];
     if (raw.every((c) => String(c === null || c === undefined ? '' : c).trim() === '')) continue;
     const obj = {};
+    const rawObj = {};
     expectedHeaders.forEach((h) => {
       const idx = col[h];
       const v = idx >= 0 ? raw[idx] : '';
-      obj[h] = h === 'is_master' ? toBool_(v) : cellToString_(v);
+      rawObj[h] = v;
+      if (h === 'is_master') obj[h] = toBool_(v);
+      else if (h === 'updated_at') obj[h] = cellToString_(v);
+      else obj[h] = idx >= 0 ? String(display[r][idx] || '').trim() : '';
     });
-    rows.push({ rowNum: r + 1, obj: obj, deleted: false });
+    rows.push({ rowNum: r + 1, obj: obj, raw: rawObj, deleted: false });
   }
   return { sheet: sheet, headers: headers, col: col, rows: rows, keyField: keyField };
 }
@@ -156,38 +179,84 @@ function findRow_(table, key) {
   return null;
 }
 
-// Schreibt nur die angegebenen Felder in die Zellen einer bestehenden Zeile.
-function patchRow_(table, row, values) {
-  Object.keys(values).forEach((field) => {
-    const idx = table.col[field];
-    if (idx === undefined || idx < 0) return; // Spalte existiert im Sheet nicht -> ignorieren
-    table.sheet.getRange(row.rowNum, idx + 1).setValue(values[field]);
-    row.obj[field] = values[field];
-  });
+// Aktuelle Zeilennummer eines Schlüssels (frisch gelesen, von unten gesucht). -1 = nicht gefunden.
+function findRowNumByKey_(table, key) {
+  const lastRow = table.sheet.getLastRow();
+  if (!key || lastRow < 2) return -1;
+  const ids = table.sheet.getRange(2, table.col[table.keyField] + 1, lastRow - 1, 1).getValues();
+  for (let i = ids.length - 1; i >= 0; i--) {
+    if (cellToString_(ids[i][0]) === key) return i + 2;
+  }
+  return -1;
 }
 
-// Hängt eine neue Zeile an (appendRow überschreibt keine parallel angelegten Zeilen).
-function appendRow_(table, obj) {
-  const rowValues = table.headers.map((h) => {
-    if (!(h in obj)) return '';
-    return obj[h] === undefined || obj[h] === null ? '' : obj[h];
+// Prüft, ob row.rowNum noch auf die Zeile mit diesem Schlüssel zeigt (Gemini kann
+// parallel Zeilen einfügen/löschen/sortieren), und sucht sie sonst neu.
+function locateRow_(table, row) {
+  const key = row.obj[table.keyField];
+  if (!key) return row.rowNum;
+  const keyCol = table.col[table.keyField] + 1;
+  const current = cellToString_(table.sheet.getRange(row.rowNum, keyCol).getValue());
+  if (current !== key) row.rowNum = findRowNumByKey_(table, key);
+  return row.rowNum;
+}
+
+// Schreibt eine Zelle. Text wird als "Nur Text" formatiert, damit Sheets nichts umwandelt.
+function writeCell_(table, rowNum, field, value) {
+  const idx = table.col[field];
+  if (idx === undefined || idx < 0) return; // Spalte existiert im Sheet nicht -> ignorieren
+  const cell = table.sheet.getRange(rowNum, idx + 1);
+  if (typeof value !== 'boolean') cell.setNumberFormat('@');
+  cell.setValue(value);
+}
+
+// Schreibt nur die angegebenen Felder in die Zellen einer bestehenden Zeile.
+function patchRow_(table, row, values) {
+  const rowNum = locateRow_(table, row);
+  if (rowNum < 0) return false; // Zeile wurde zwischenzeitlich entfernt
+  Object.keys(values).forEach((field) => {
+    writeCell_(table, rowNum, field, values[field]);
+    row.obj[field] = values[field];
   });
-  table.sheet.appendRow(rowValues);
-  const row = { rowNum: table.sheet.getLastRow(), obj: obj, deleted: false };
+  return true;
+}
+
+// Hängt eine neue Zeile an: appendRow nur mit dem Schlüssel (überschreibt keine parallel
+// angelegten Zeilen), dann Zeile per Schlüssel wiederfinden und Werte als Text schreiben.
+function appendRow_(table, obj) {
+  const key = obj[table.keyField];
+  table.sheet.appendRow(table.headers.map((h) => (h === table.keyField ? key : '')));
+  const row = { rowNum: findRowNumByKey_(table, key), obj: {}, deleted: false };
+  row.obj[table.keyField] = key;
   table.rows.push(row);
+  const values = {};
+  Object.keys(obj).forEach((h) => {
+    if (h === table.keyField) return;
+    values[h] = obj[h] === undefined || obj[h] === null ? '' : obj[h];
+  });
+  patchRow_(table, row, values);
   return row;
 }
 
-// Löscht markierte Zeilen von unten nach oben und prüft vorher, ob die ID noch passt.
+// Löscht markierte Zeilen. Die Zeilennummern werden frisch per Schlüssel ermittelt,
+// damit verschobene Zeilen trotzdem gelöscht werden (und nie eine falsche).
 function flushDeletions_(table) {
-  const idCol = table.col[table.keyField] + 1;
-  table.rows
-    .filter((row) => row.deleted && row.rowNum)
-    .sort((a, b) => b.rowNum - a.rowNum)
-    .forEach((row) => {
-      const current = cellToString_(table.sheet.getRange(row.rowNum, idCol).getValue());
-      if (current === row.obj[table.keyField]) table.sheet.deleteRow(row.rowNum);
-    });
+  const keys = {};
+  table.rows.forEach((row) => {
+    if (row.deleted && row.obj[table.keyField]) keys[row.obj[table.keyField]] = true;
+  });
+  if (!Object.keys(keys).length) return;
+  // Im selben Request neu angelegte Zeilen mit gleichem Schlüssel (Löschen + Rückgängig) schützen
+  const keep = {};
+  table.rows.forEach((row) => {
+    if (!row.deleted && keys[row.obj[table.keyField]]) keep[locateRow_(table, row)] = true;
+  });
+  const lastRow = table.sheet.getLastRow();
+  if (lastRow < 2) return;
+  const ids = table.sheet.getRange(2, table.col[table.keyField] + 1, lastRow - 1, 1).getValues();
+  for (let i = ids.length - 1; i >= 0; i--) {
+    if (keys[cellToString_(ids[i][0])] && !keep[i + 2]) table.sheet.deleteRow(i + 2);
+  }
 }
 
 // Vergibt IDs für Zeilen, die ohne ID im Sheet stehen (z. B. von Gemini angelegt).
@@ -200,6 +269,31 @@ function ensureItemIds_(table) {
     while (used[id]) id = makeId_(row.obj.name);
     used[id] = true;
     patchRow_(table, row, { id: id });
+  });
+}
+
+// Vereinheitlicht Status/Kanal/Master. Erkannte Schreibweisen (auch Synonyme und leere
+// Felder) werden kanonisch ins Sheet zurückgeschrieben. Unbekannte Werte bleiben im Sheet
+// unverändert, die App bekommt einen sicheren Standard (Status "needed", Kanal "supermarkt").
+function normalizeItems_(table) {
+  table.rows.forEach((row) => {
+    if (!row.obj.id) return;
+    const fix = {};
+
+    const status = row.obj.status ? canonical_(STATUS_SYNONYMS, row.obj.status) : 'needed';
+    if (status && status !== row.obj.status) fix.status = status;
+    if (!status) row.obj.status = 'needed';
+
+    const channel = row.obj.channel ? canonical_(CHANNEL_SYNONYMS, row.obj.channel) : 'supermarkt';
+    if (channel && channel !== row.obj.channel) fix.channel = channel;
+    if (!channel) row.obj.channel = 'supermarkt';
+
+    const rawMaster = row.raw ? row.raw.is_master : row.obj.is_master;
+    if (typeof rawMaster !== 'boolean' && String(rawMaster === null || rawMaster === undefined ? '' : rawMaster).trim() !== '') {
+      fix.is_master = toBool_(rawMaster);
+    }
+
+    if (Object.keys(fix).length) patchRow_(table, row, fix);
   });
 }
 
@@ -227,7 +321,7 @@ function applyItemUpserts_(table, upserts, result) {
 
     let row = findRow_(table, incId);
     let matchedByName = false;
-    if (!row) {
+    if (!row && isNew) {
       const normName = normalizeName_(incoming.name);
       if (normName) {
         row = table.rows.find((r) => !r.deleted && r.obj.id && normalizeName_(r.obj.name) === normName) || null;
@@ -334,7 +428,7 @@ function doPost(e) {
     if (action === 'ping') {
       return jsonOut_({
         ok: true,
-        apiVersion: 2,
+        apiVersion: 3,
         serverTime: new Date().toISOString(),
         sheetName: ss.getName(),
         itemCount: items.rows.length
@@ -342,6 +436,7 @@ function doPost(e) {
     }
 
     ensureItemIds_(items);
+    normalizeItems_(items);
     const plan = readTable_(planSheet, PLAN_HEADERS, 'slot');
     const result = { idMap: {}, skipped: [] };
 
@@ -367,7 +462,7 @@ function doPost(e) {
 
     return jsonOut_({
       ok: true,
-      apiVersion: 2,
+      apiVersion: 3,
       serverTime: new Date().toISOString(),
       items: aliveObjects_(items),
       wochenplan: aliveObjects_(plan),
