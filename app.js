@@ -48,7 +48,8 @@
       onlyNeeded: false,
       search: '',
       collapsedGroups: {},
-      wochenplanCollapsed: false
+      wochenplanCollapsed: true,
+      wochenplanPrefSet: false   // true, sobald der Nutzer die Karte selbst auf-/zuklappt
     }
   };
 
@@ -153,6 +154,8 @@
       if (Array.isArray(parsed.dirtyPlanSlots)) {
         for (const slot of parsed.dirtyPlanSlots) loaded.planChanges[slot] = { fields: [...PLAN_FIELDS] };
       }
+      // Wochenplan standardmäßig eingeklappt, solange der Nutzer nichts anderes gewählt hat
+      if (!loaded.ui.wochenplanPrefSet) loaded.ui.wochenplanCollapsed = true;
       delete loaded.dirtyItemIds;
       delete loaded.dirtyPlanSlots;
       return loaded;
@@ -714,10 +717,31 @@
     commit();
   }
 
+  // Erledigte Gänge (alles im Wagen) werden eingeklappt. Nach dem letzten Haken bleibt der
+  // Gang noch kurz offen, damit man sieht, was passiert ist. Per Tipp wieder aufklappbar.
+  const AISLE_FOLD_DELAY_MS = 1500;
+  const expandedDoneAisles = new Set();
+  const aisleCompletedAt = new Map();
+
+  function aisleOf(item) {
+    return AISLES.includes(item.aisle) ? item.aisle : '3. Trockensortiment & Backwaren';
+  }
+
   function toggleShopItem(id) {
     const item = findItem(id);
     if (!item) return;
     updateItem(id, { status: item.status === 'bought' ? 'needed' : 'bought' });
+    const aisle = aisleOf(item);
+    const filter = state.ui.channelFilter;
+    const stillOpen = state.items.some((i) =>
+      i.status === 'needed' && aisleOf(i) === aisle && (filter === 'all' || i.channel === filter));
+    if (!stillOpen) {
+      aisleCompletedAt.set(aisle, Date.now());
+      setTimeout(renderShopMode, AISLE_FOLD_DELAY_MS + 50);
+    } else {
+      aisleCompletedAt.delete(aisle);
+      expandedDoneAisles.delete(aisle);
+    }
     commit();
   }
 
@@ -902,8 +926,7 @@
     for (const a of AISLES) aisleMap.set(a, []);
 
     for (const item of visible) {
-      const a = AISLES.includes(item.aisle) ? item.aisle : '3. Trockensortiment & Backwaren';
-      aisleMap.get(a).push(item);
+      aisleMap.get(aisleOf(item)).push(item);
     }
 
     let html = '';
@@ -912,14 +935,23 @@
       // Open items first, bought items below
       items.sort((a, b) => (a.status === 'bought') - (b.status === 'bought'));
       const openCount = items.filter((i) => i.status === 'needed').length;
+      const done = openCount === 0;
+      const justCompleted = Date.now() - (aisleCompletedAt.get(aisleName) || 0) < AISLE_FOLD_DELAY_MS;
+      const folded = done && !justCompleted && !expandedDoneAisles.has(aisleName);
+      const header = done
+        ? `<button class="group-header" type="button" data-toggle-aisle="${escapeHtml(aisleName)}" aria-expanded="${!folded}">
+            <span class="group-title">${escapeHtml(aisleName)}</span>
+            <span class="group-badge is-done">✓ ${items.length} im Wagen</span>
+          </button>`
+        : `<div class="group-header" style="cursor: default;">
+            <span class="group-title">${escapeHtml(aisleName)}</span>
+            <span class="group-badge has-needed">${openCount} offen</span>
+          </div>`;
 
       html += `
-        <div class="group-card">
-          <div class="group-header" style="cursor: default;">
-            <span class="group-title">${escapeHtml(aisleName)}</span>
-            <span class="group-badge ${openCount ? 'has-needed' : ''}">${openCount} offen</span>
-          </div>
-          <div class="group-items">
+        <div class="group-card ${done ? 'is-done' : ''}">
+          ${header}
+          <div class="group-items ${folded ? 'collapsed' : ''}">
             ${items.map((item) => {
               const bought = item.status === 'bought';
               const qtyText = [item.qty, item.unit].filter(Boolean).join(' ');
@@ -965,6 +997,36 @@
     }
   }
 
+  // --- Bildschirm im Einkaufsmodus anlassen (Screen Wake Lock) ---
+  let wakeLock = null;
+  let wakeLockBusy = false;
+
+  async function updateWakeLock() {
+    if (!('wakeLock' in navigator) || wakeLockBusy) return;
+    const want = state.ui.mode === 'shop' && document.visibilityState === 'visible';
+    if (want === Boolean(wakeLock)) return;
+    wakeLockBusy = true;
+    try {
+      if (want) {
+        const lock = await navigator.wakeLock.request('screen');
+        wakeLock = lock;
+        // Das System gibt die Sperre z. B. beim App-Wechsel frei
+        lock.addEventListener('release', () => { if (wakeLock === lock) wakeLock = null; });
+      } else {
+        const lock = wakeLock;
+        wakeLock = null;
+        await lock.release();
+      }
+    } catch {
+      wakeLock = null; // z. B. Energiesparmodus — dann eben ohne
+    } finally {
+      wakeLockBusy = false;
+    }
+    // Falls sich der Wunsch während der Anfrage geändert hat (schneller Moduswechsel)
+    const wantNow = state.ui.mode === 'shop' && document.visibilityState === 'visible';
+    if (wantNow !== Boolean(wakeLock)) updateWakeLock();
+  }
+
   function render() {
     document.querySelectorAll('.mode-tab').forEach((tab) => {
       const active = tab.dataset.mode === state.ui.mode;
@@ -979,6 +1041,7 @@
     renderCounts();
     renderCheckMode();
     renderShopMode();
+    updateWakeLock();
   }
 
   // --- Modals ---
@@ -1070,6 +1133,7 @@
 
     $('toggleWochenplan').addEventListener('click', () => {
       state.ui.wochenplanCollapsed = !state.ui.wochenplanCollapsed;
+      state.ui.wochenplanPrefSet = true;
       saveState();
       renderWochenplan();
     });
@@ -1132,6 +1196,16 @@
     });
 
     $('shopList').addEventListener('click', (e) => {
+      const aisleBtn = e.target.closest('[data-toggle-aisle]');
+      if (aisleBtn) {
+        const aisle = aisleBtn.dataset.toggleAisle;
+        const isOpen = aisleBtn.getAttribute('aria-expanded') === 'true';
+        aisleCompletedAt.delete(aisle);
+        if (isOpen) expandedDoneAisles.delete(aisle);
+        else expandedDoneAisles.add(aisle);
+        renderShopMode();
+        return;
+      }
       const editBtn = e.target.closest('[data-edit-item]');
       if (editBtn) {
         const item = state.items.find((i) => i.id === editBtn.dataset.editItem);
@@ -1320,6 +1394,7 @@
     // Online & Tab-Resume auto-sync
     window.addEventListener('online', autoSync);
     document.addEventListener('visibilitychange', () => {
+      updateWakeLock();
       if (document.visibilityState === 'visible') autoSync();
     });
   }

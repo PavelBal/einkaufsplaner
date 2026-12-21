@@ -254,6 +254,11 @@ body {
   background: var(--primary-soft);
   color: var(--primary);
 }
+.group-badge.is-done {
+  background: var(--primary-soft);
+  color: var(--primary);
+}
+.group-card.is-done .group-title { color: var(--muted); }
 
 .group-items {
   border-top: 1px solid var(--border);
