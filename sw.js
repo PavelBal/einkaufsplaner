@@ -1,6 +1,6 @@
 // WICHTIG: Bei JEDEM Deploy (Änderung an HTML/CSS/JS/JSON) hochzählen.
 // Nur eine geänderte sw.js löst auf den Geräten ein sauberes, atomares Update aus.
-const CACHE_VERSION = 'v3';
+const CACHE_VERSION = 'v4';
 const CACHE_NAME = `einkaufsplaner-${CACHE_VERSION}`;
 const APP_SHELL = [
   './',
@@ -9,7 +9,11 @@ const APP_SHELL = [
   './app.js',
   './master-list.json',
   './manifest.json',
-  './icons/icon.svg'
+  './icons/icon.svg',
+  './icons/apple-touch-icon.png',
+  './icons/icon-192.png',
+  './icons/icon-512.png',
+  './icons/icon-maskable-512.png'
 ];
 
 self.addEventListener('install', (event) => {

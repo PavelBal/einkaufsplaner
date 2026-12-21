@@ -59,12 +59,15 @@
   const SYNC_TIMEOUT_MS = 15000;
   const RETRY_DELAYS_MS = [5000, 30000, 120000];
   const UNDO_TOAST_MS = 6000;
+  const MIN_AUTO_PULL_INTERVAL_MS = 30000;   // automatische Syncs ohne lokale Änderungen
+  const SW_UPDATE_CHECK_INTERVAL_MS = 5 * 60 * 1000;
 
   let syncTimer = null;
   let isSyncing = false;
   let resyncRequested = false;   // Sync-Trigger, der während eines laufenden Requests einging
   let forcePullRequested = false;
   let lastSyncError = null;
+  let lastSyncDoneAt = 0; // lokale Uhr, nur im Speicher
   let retryAttempt = 0;
   let toastTimer = null;
 
@@ -503,6 +506,17 @@
     return dropped;
   }
 
+  // Automatischer Sync beim Zurückkehren in die App / wenn das Netz zurück ist.
+  // Ohne lokale Änderungen höchstens alle 30 s — vermeidet Sync-Stürme beim App-Wechsel.
+  function autoSync() {
+    const recentlySynced = Date.now() - lastSyncDoneAt < MIN_AUTO_PULL_INTERVAL_MS;
+    if (!hasSyncConfig() || !navigator.onLine || (pendingCount() === 0 && recentlySynced && !lastSyncError)) {
+      renderSyncStatus(); // Anzeige trotzdem aktualisieren (z. B. "Offline" -> "Synchronisiert")
+      return;
+    }
+    syncWithServer({ silent: true });
+  }
+
   async function syncWithServer({ silent = false, forcePull = false } = {}) {
     if (!hasSyncConfig()) {
       if (!silent) openModal('settingsModal');
@@ -567,6 +581,7 @@
       const dropped = applyServerResponse(data);
       state.lastSyncAt = data.serverTime || nowIso();
       lastSyncError = null;
+      lastSyncDoneAt = Date.now();
       retryAttempt = 0;
       succeeded = true;
       saveState();
@@ -609,10 +624,44 @@
   }
 
   // --- Smart Deduplication ---
+  // Singular/Plural-Abgleich: Ein Wort gilt als Pluralform des anderen, wenn es genau
+  // eine typische Plural-Endung mehr hat ("Zitrone"/"Zitronen", "Kartoffel"/"Kartoffeln",
+  // "Brot"/"Brote"). Die Endung "-er" ist bewusst nicht dabei ("Butt" ≠ "Butter");
+  // unregelmäßige Fälle stehen in PLURAL_EXCEPTIONS ("Ei"/"Eier", aber nicht "Eis").
+  const PLURAL_SUFFIXES = ['n', 'en', 'e', 's', 'nen'];
+  const PLURAL_EXCEPTIONS = { ei: 'eier' };
+
+  function isPluralOf(base, plural) {
+    if (PLURAL_EXCEPTIONS[base] === plural) return true;
+    return base.length >= 3 && PLURAL_SUFFIXES.some((suffix) => base + suffix === plural);
+  }
+
+  function sameWordForm(a, b) {
+    return a === b || isPluralOf(a, b) || isPluralOf(b, a);
+  }
+
+  // Vergleicht normalisierte Namen Wort für Wort (gleiche Wortanzahl).
+  function namesMatch(a, b) {
+    const wa = a.split(' ');
+    const wb = b.split(' ');
+    return wa.length === wb.length && wa.every((w, i) => sameWordForm(w, wb[i]));
+  }
+
+  // Sucht einen bestehenden Artikel: 1. exakter Name, 2. Singular/Plural-Variante,
+  // 3. eine Alternative in Namen wie "Milch / Haferdrink" oder "Nudeln & Spaghetti".
   function findExistingByName(rawName) {
     const target = normalizeName(rawName);
     if (!target) return null;
-    return state.items.find((item) => normalizeName(item.name) === target) || null;
+    const exact = state.items.find((item) => normalizeName(item.name) === target);
+    if (exact) return exact;
+
+    const byForm = state.items.find((item) => namesMatch(normalizeName(item.name), target));
+    if (byForm) return byForm;
+
+    return state.items.find((item) =>
+      /[/&]/.test(item.name) &&
+      item.name.split(/[/&]/).some((part) => namesMatch(normalizeName(part), target))
+    ) || null;
   }
 
   function guessAisle(name) {
@@ -632,12 +681,27 @@
     return '3. Trockensortiment & Backwaren';
   }
 
+  const QTY_RE = '(\\d+(?:[.,]\\d+)?(?:\\/\\d+)?|[½¼¾⅓⅔])';
+  const UNIT_RE = '(kg|gramm|gr|g|mg|ml|cl|liter|ltr|l|stück|stck|stk|st|bund|packung(?:en)?|pack|pckg|pck|pkg|dose(?:n)?|glas|gläser|flasche(?:n)?|becher|beutel|tüte(?:n)?|netz|kiste|el|tl|zehe(?:n)?|scheibe(?:n)?|prise(?:n)?)';
+
+  // Versteht u. a.: "250g Tofu", "Tofu 250g", "Tofu 250 g", "2 Zitronen", "2x Knoblauch",
+  // "Knoblauch x2", "Knoblauch 2x", "½ Bund Petersilie", "1/2 Bund Petersilie", "Milch 2 l".
   function parseQuickInput(raw) {
-    const text = raw.trim();
-    const match = text.match(/^(\d+(?:[.,]\d+)?)\s*(kg|g|ml|l|stk|st|bund|packung|pack|dose|dosen|el|tl|zehen)?\s+(.+)$/i);
-    if (match) {
-      return { qty: match[1], unit: match[2] || '', name: match[3].trim() };
-    }
+    const text = raw.trim().replace(/\s+/g, ' ');
+    const clean = (m) => ({
+      qty: m.qty.replace(/^x/i, ''),
+      unit: m.unit || '',
+      name: m.name.trim()
+    });
+
+    // Menge vorne: "250g Tofu", "2x Knoblauch", "2 x Knoblauch"
+    let m = text.match(new RegExp(`^${QTY_RE}\\s*(?:x\\s*)?${UNIT_RE}?\\.?\\s+(.+)$`, 'i'));
+    if (m) return clean({ qty: m[1], unit: m[2], name: m[3] });
+
+    // Menge hinten: "Tofu 250g", "Knoblauch x2", "Knoblauch 2x", "Milch 2 l"
+    m = text.match(new RegExp(`^(.+?)\\s+(?:x\\s*)?${QTY_RE}\\s*(?:x)?\\s*${UNIT_RE}?\\.?$`, 'i'));
+    if (m) return clean({ name: m[1], qty: m[2], unit: m[3] });
+
     return { qty: '', unit: '', name: text };
   }
 
@@ -1029,8 +1093,10 @@
       const raw = input.value.trim();
       if (!raw) return;
 
-      const parsed = parseQuickInput(raw);
-      const existing = findExistingByName(parsed.name);
+      // Heißt ein Artikel exakt wie die Eingabe (z. B. "Vitamin B 12"), nicht als Menge zerlegen.
+      const exactItem = state.items.find((i) => normalizeName(i.name) === normalizeName(raw));
+      const parsed = exactItem ? { qty: '', unit: '', name: exactItem.name } : parseQuickInput(raw);
+      const existing = exactItem || findExistingByName(parsed.name);
 
       if (existing) {
         const wasNeeded = existing.status === 'needed';
@@ -1252,17 +1318,16 @@
     });
 
     // Online & Tab-Resume auto-sync
-    window.addEventListener('online', () => syncWithServer({ silent: true }));
+    window.addEventListener('online', autoSync);
     document.addEventListener('visibilitychange', () => {
-      if (document.visibilityState === 'visible' && hasSyncConfig() && navigator.onLine) {
-        syncWithServer({ silent: true });
-      }
+      if (document.visibilityState === 'visible') autoSync();
     });
   }
 
   // --- App-Updates (Service Worker) ---
   let appUpdatePending = false;
   let swRegistration = null;
+  let lastSwUpdateCheck = Date.now();
 
   // Neue Version erst laden, wenn der Nutzer gerade nichts tut (kein Modal, keine Eingabe, kein Sync).
   // Alle Daten liegen bereits in localStorage, ein Reload verliert also nichts.
@@ -1299,7 +1364,10 @@
     // iOS/Android-PWAs werden oft nur "resumed" statt neu geladen -> dann aktiv auf Updates prüfen.
     document.addEventListener('visibilitychange', () => {
       if (document.visibilityState !== 'visible') return;
-      if (swRegistration && navigator.onLine) swRegistration.update().catch(() => {});
+      if (swRegistration && navigator.onLine && Date.now() - lastSwUpdateCheck > SW_UPDATE_CHECK_INTERVAL_MS) {
+        lastSwUpdateCheck = Date.now();
+        swRegistration.update().catch(() => {});
+      }
       maybeApplyAppUpdate();
     });
   }
