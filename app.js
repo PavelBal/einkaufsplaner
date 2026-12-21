@@ -93,8 +93,14 @@
       .replace(/"/g, '&quot;');
   }
 
+  let undoToastActive = false;
+
   function hideToast() {
     $('toast').classList.add('hidden');
+    if (undoToastActive) {
+      undoToastActive = false;
+      maybeApplyAppUpdate(); // ein wartendes Update erst nach Ablauf der Undo-Möglichkeit laden
+    }
   }
 
   // action: optional { label, fn } -> Button im Toast (z. B. "Rückgängig")
@@ -111,12 +117,14 @@
       btn.textContent = action.label;
       btn.addEventListener('click', () => {
         clearTimeout(toastTimer);
+        undoToastActive = false; // kein Update-Reload, bevor die Aktion gelaufen ist
         hideToast();
         action.fn();
       }, { once: true });
       el.appendChild(btn);
     }
     el.classList.toggle('has-action', Boolean(action));
+    undoToastActive = Boolean(action);
     el.classList.remove('hidden');
     clearTimeout(toastTimer);
     toastTimer = setTimeout(hideToast, duration);
@@ -232,40 +240,64 @@
       if (index < 0) continue;
       const item = state.items[index];
       const prevChange = state.itemChanges[id] ? structuredClone(state.itemChanges[id]) : null;
-      const inflightNew = Boolean(state.inflight && state.inflight.itemChanges[id]);
+      const inflightChange = state.inflight && state.inflight.itemChanges[id]
+        ? structuredClone(state.inflight.itemChanges[id])
+        : null;
       delete state.itemChanges[id];
       // Nie gesyncte Items müssen dem Server nicht gelöscht gemeldet werden.
-      const queueDeletion = !(prevChange && prevChange.isNew && !inflightNew);
+      const queueDeletion = !(prevChange && prevChange.isNew && !inflightChange);
       if (queueDeletion && !state.deletedItemIds.includes(id)) state.deletedItemIds.push(id);
       state.items.splice(index, 1);
-      records.push({ item: structuredClone(item), index, prevChange, queueDeletion });
+      records.push({ item: structuredClone(item), index, prevChange, inflightChange, queueDeletion });
     }
     return records;
   }
 
+  // Vom Server per Namen gemergte IDs (alt -> neu), damit offene Undo-Records gültig bleiben.
+  const idAliases = new Map();
+  function resolveId(id) {
+    let cur = id;
+    for (let i = 0; i < 10 && idAliases.has(cur); i++) cur = idAliases.get(cur);
+    return cur;
+  }
+
+  function mergeChange(a, b) {
+    if (!a && !b) return null;
+    return {
+      fields: union(a && a.fields, b && b.fields),
+      isNew: Boolean((a && a.isNew) || (b && b.isNew))
+    };
+  }
+
   // Undo: stellt entfernte Items wieder her bzw. setzt geänderte Felder zurück.
-  // snapshots: [{ item, index?, prevChange?, queueDeletion? }]
+  // snapshots: [{ item, fields?, index?, prevChange?, inflightChange?, queueDeletion? }]
+  // `fields` begrenzt das Zurücksetzen auf die Felder, die die Aktion geändert hat
+  // (sonst würden zwischenzeitliche Gemini-Änderungen an anderen Feldern überschrieben).
   function restoreItems(snapshots) {
     for (const snap of [...snapshots].reverse()) {
       const original = snap.item;
-      const existing = findItem(original.id);
+      const id = resolveId(original.id);
+      const existing = findItem(id);
       if (existing) {
         const patch = {};
-        for (const f of ITEM_FIELDS) patch[f] = original[f];
-        updateItem(original.id, patch);
+        for (const f of snap.fields || ITEM_FIELDS) patch[f] = original[f];
+        updateItem(id, patch);
         continue;
       }
       const index = Math.min(snap.index ?? state.items.length, state.items.length);
-      state.items.splice(index, 0, { ...original, updated_at: nowIso() });
-      if (state.deletedItemIds.includes(original.id)) {
+      state.items.splice(index, 0, { ...original, id, updated_at: nowIso() });
+      // Änderungen, die vor dem Löschen offen oder unterwegs waren (Request evtl. fehlgeschlagen):
+      // erneut senden ist idempotent.
+      const pending = mergeChange(snap.prevChange, snap.inflightChange);
+      if (state.deletedItemIds.includes(id)) {
         // Löschung noch nicht gesendet -> einfach zurücknehmen
-        state.deletedItemIds = state.deletedItemIds.filter((d) => d !== original.id);
-        if (snap.prevChange) state.itemChanges[original.id] = snap.prevChange;
+        state.deletedItemIds = state.deletedItemIds.filter((d) => d !== id);
+        if (pending) state.itemChanges[id] = mergeChange(state.itemChanges[id], pending);
       } else if (snap.queueDeletion) {
-        // Löschung ist schon beim Server -> neu anlegen (gleiche ID)
-        recordItemChange(original.id, ITEM_FIELDS, true);
-      } else if (snap.prevChange) {
-        state.itemChanges[original.id] = snap.prevChange;
+        // Löschung ist schon beim Server (oder unterwegs) -> neu anlegen (gleiche ID)
+        recordItemChange(id, ITEM_FIELDS, true);
+      } else if (pending) {
+        state.itemChanges[id] = mergeChange(state.itemChanges[id], pending);
       }
     }
   }
@@ -320,41 +352,53 @@
     if (!url || !token) throw new Error('Sync-URL oder Token fehlt.');
 
     // Timeout: im Supermarkt ist navigator.onLine oft true, obwohl kaum Netz da ist.
+    // Er gilt bis die Antwort komplett gelesen ist (nicht nur bis zu den Headern).
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), SYNC_TIMEOUT_MS);
-    let res;
-    try {
-      res = await fetch(url, {
-        method: 'POST',
-        headers: { 'Content-Type': 'text/plain;charset=utf-8' },
-        body: JSON.stringify({ ...payload, token }),
-        signal: controller.signal
-      });
-    } catch (err) {
-      const e = new Error(err.name === 'AbortError' ? 'Zeitüberschreitung' : 'Netzwerkfehler');
+    const networkError = (err) => {
+      const e = new Error(err && err.name === 'AbortError' ? 'Zeitüberschreitung' : 'Netzwerkfehler');
       e.retryable = true;
-      throw e;
+      return e;
+    };
+    try {
+      let res;
+      try {
+        res = await fetch(url, {
+          method: 'POST',
+          headers: { 'Content-Type': 'text/plain;charset=utf-8' },
+          body: JSON.stringify({ ...payload, token }),
+          signal: controller.signal
+        });
+      } catch (err) {
+        throw networkError(err);
+      }
+
+      if (!res.ok) {
+        const e = new Error(`HTTP ${res.status}`);
+        e.retryable = res.status >= 500 || res.status === 429;
+        throw e;
+      }
+      let text;
+      try {
+        text = await res.text();
+      } catch (err) {
+        throw networkError(err);
+      }
+      let data;
+      try {
+        data = JSON.parse(text);
+      } catch {
+        throw new Error('Antwort ist kein JSON (Web-App-Zugriff auf „Jeder“ gestellt?)');
+      }
+      if (!data.ok) {
+        const e = new Error(data.error || 'Unbekannter API-Fehler');
+        e.retryable = Boolean(data.retryable);
+        throw e;
+      }
+      return data;
     } finally {
       clearTimeout(timer);
     }
-
-    if (!res.ok) {
-      const e = new Error(`HTTP ${res.status}`);
-      e.retryable = res.status >= 500 || res.status === 429;
-      throw e;
-    }
-    let data;
-    try {
-      data = await res.json();
-    } catch {
-      throw new Error('Antwort ist kein JSON (Web-App-Zugriff auf „Jeder“ gestellt?)');
-    }
-    if (!data.ok) {
-      const e = new Error(data.error || 'Unbekannter API-Fehler');
-      e.retryable = Boolean(data.retryable);
-      throw e;
-    }
-    return data;
   }
 
   // Nach einem fehlgeschlagenen (oder durch App-Kill unterbrochenen) Request die
@@ -394,6 +438,7 @@
     // 1. Vom Server per Namen gemergte Items: lokale IDs umschreiben
     const idMap = data.idMap || {};
     for (const [oldId, newId] of Object.entries(idMap)) {
+      idAliases.set(oldId, newId);
       const local = findItem(oldId);
       if (local) {
         state.items = state.items.filter((i) => i.id !== newId || i === local);
@@ -552,8 +597,8 @@
       if (followUpForce) {
         syncWithServer({ silent: false, forcePull: true });
       } else if (succeeded) {
-        // Edits aus der Flugphase sofort nachschieben.
-        if (pendingCount() > 0) scheduleAutoSync(FOLLOW_UP_SYNC_DELAY_MS);
+        // Edits aus der Flugphase und Trigger (manueller Sync, Resume) sofort nachholen.
+        if (pendingCount() > 0 || followUp) scheduleAutoSync(FOLLOW_UP_SYNC_DELAY_MS);
       } else if (error && error.retryable && (pendingCount() > 0 || followUp)) {
         // Netz-/Timeout-/Lock-Fehler: Retry mit Backoff (5 s, 30 s, dann alle 2 min)
         const delay = RETRY_DELAYS_MS[Math.min(retryAttempt, RETRY_DELAYS_MS.length - 1)];
@@ -624,7 +669,7 @@
     const toRemove = [];
     for (const item of bought) {
       if (item.is_master) {
-        snapshots.push({ item: structuredClone(item) });
+        snapshots.push({ item: structuredClone(item), fields: ['status', 'qty', 'unit'] });
         updateItem(item.id, { status: 'stock', qty: '', unit: '' });
       } else {
         toRemove.push(item.id);
@@ -1226,17 +1271,22 @@
     const modalOpen = document.querySelector('.modal-backdrop:not(.hidden)');
     const el = document.activeElement;
     const typing = el && /^(INPUT|TEXTAREA|SELECT)$/.test(el.tagName) && el.value;
-    if (isSyncing || modalOpen || typing) return;
+    const quickAddDraft = $('quickAddInput').value.trim();
+    if (isSyncing || modalOpen || typing || quickAddDraft || undoToastActive) return;
     appUpdatePending = false;
     window.location.reload();
   }
 
   function registerServiceWorker() {
     if (!('serviceWorker' in navigator)) return;
-    const hadController = Boolean(navigator.serviceWorker.controller);
+    // Bei der Erstinstallation übernimmt der SW die Seite einmal (clients.claim) — das ist kein Update.
+    let ignoreNextControllerChange = !navigator.serviceWorker.controller;
 
     navigator.serviceWorker.addEventListener('controllerchange', () => {
-      if (!hadController) return; // Erstinstallation, kein Update
+      if (ignoreNextControllerChange) {
+        ignoreNextControllerChange = false;
+        return;
+      }
       appUpdatePending = true;
       maybeApplyAppUpdate();
     });
